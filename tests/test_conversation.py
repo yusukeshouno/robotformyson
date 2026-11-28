@@ -593,3 +593,20 @@ def test_ollama_late_face_parts_reach_conversation(monkeypatch):
         assert brain.history[-1]["content"].startswith("[joy] うん！ いいよ。 {")
     finally:
         srv.close()
+
+
+def test_name_as_a_thing_is_not_a_call():
+    w = cv.wake_variants("イモ")
+    for heard in ["イモ、おはよう", "イモオハイオ", "楽しかったイモ", "イモ!", "イモは なにが すき？",
+                  "ねえ芋", "イモー！", "イモ何時?"]:
+        assert cv.is_called(heard, w), heard
+    for heard in ["イモが増えてきまして、NFTが盛り上がっていた時に", "イモの作品次第", "イモが集めたやつかな",
+                  "イモートが寝てる", "イモの見つけた", "いもうとが ねてる"]:
+        assert not cv.is_called(heard, w), heard
+    assert cv.is_called("イモの絵、かいて。イモ、きいてる？", w)   # 2回目は呼びかけ
+
+
+def test_overheard_name_as_a_thing_is_ignored():
+    c = cv.Conversation(FixedBrain(), wake_words=("イモ",), is_attended=lambda: False)
+    assert not c.should_reply("イモが増えてきまして")
+    assert c.should_reply("イモ、おはよう")

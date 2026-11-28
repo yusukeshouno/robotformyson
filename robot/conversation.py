@@ -108,6 +108,28 @@ def contains_any(text, words):
     return any(normalize(w) in t for w in words)
 
 
+# 名前のすぐあとにこれが続くと、呼びかけではなく「物の名前」として話している（だれかの会話）。
+# Whisper は名前のヒントにひっぱられ、「今が」「いいもの」「妹」を「イモが」「イモの」「イモート」と書く。
+# 子どもがイモに話しかけるときは「イモ、…」「イモ …」「…、イモ」「イモは …？」になる
+_NOT_CALL_AFTER = re.compile(r"^(の|が|を|に|で|ーと|うと|ート)")
+
+
+def is_called(text, words):
+    """名前で呼ばれたか。名前が「〇〇が」「〇〇の」のように物の名前として出てくるだけなら False。"""
+    t = normalize(text)
+    for w in words:
+        n = normalize(w)
+        start = 0
+        while True:
+            i = t.find(n, start)
+            if i < 0:
+                break
+            if not _NOT_CALL_AFTER.match(t[i + len(n):]):
+                return True
+            start = i + 1
+    return False
+
+
 def is_unsafe(text):
     t = normalize(text)
     for w in NG_OK_WORDS:
@@ -1239,10 +1261,10 @@ class Conversation:
         顔の登録で「あってる？」と聞いたあとは、Vosk が「うん」「ちがう」と聞いていればそれを使う。
         """
         thinking, self._thinking = self._thinking, False
-        called = bool(rough and self.wake_words and contains_any(rough, self.wake_words))
+        called = bool(rough and self.wake_words and is_called(rough, self.wake_words))
         if self.asleep() and not called:  # 眠っているあいだの物音・話し声には反応しない
             return
-        if (rough and self.wake_words and contains_any(rough, self.wake_words)
+        if (rough and self.wake_words and is_called(rough, self.wake_words)
                 and not (self.enroll and self.enroll.active)):
             # 「イモ…」と呼ばれたのに、そのあとが聞き取れなかった: 呼ばれたことには答えて、もう一度聞く
             self.events.put(("heard", 0))
@@ -1286,7 +1308,7 @@ class Conversation:
     def should_reply(self, text):
         if self.enroll and self.enroll.active:  # 顔の登録の途中（「うん」も聞く）
             return True
-        if contains_any(text, self.wake_words):  # 「芋」1文字でも呼ばれたことになる
+        if is_called(text, self.wake_words):  # 「芋」1文字でも呼ばれたことになる（「イモが…」はのぞく）
             return True
         if self.asleep():  # 眠っているあいだは、名前を呼ばれたときだけ起きて返事する
             return False
