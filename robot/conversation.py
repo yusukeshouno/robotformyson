@@ -864,6 +864,15 @@ class WhisperClient:
         return text.replace(" ", "").replace("　", "").strip()  # "" = 声ではなかった
 
 
+def loudest(pcm_bytes, rate=16000, frame=0.03):
+    """30ms ごとの音の大きさ（RMS、0〜1）の最大。Whisper サーバーの loudest と同じ。"""
+    x = np.frombuffer(pcm_bytes[:len(pcm_bytes) // 2 * 2], np.int16).astype(np.float32) / 32768
+    n = max(1, int(rate * frame))
+    if len(x) < n:
+        return float(np.sqrt((x * x).mean())) if len(x) else 0.0
+    return float(np.sqrt((x[:len(x) // n * n].reshape(-1, n) ** 2).mean(axis=1)).max())
+
+
 def pick_rate(device=None, want=16000):
     """録音のサンプリングレート。音声認識モデルは 16kHz 用なので、録れるなら 16kHz で録る
     （44.1kHz を渡すと Vosk の中で変換が1回ふえ、聞き取りが少し悪くなる）。"""
@@ -924,6 +933,9 @@ class Ears:
         self._quiet_left = 0   # あと何バイト「静か」が続けば、前の音を捨ててよいか
         self._loud_bytes = 0   # この発話で「声かも」だった音の長さ（バイト）
 
+    # これより小さい音（30ms ごとの大きさの最大、0〜1）は書き起こしに送らない。
+    # 2026-11-28 実際の音27件で、0.03 未満はどのモデルでも聞き取れず、聞き取れたのはほぼ 0.26 以上（最小 0.068）
+    MIN_LOUD = float(os.environ.get("ROBOT_MIN_LOUD", "0.04"))
     SPOT_MAX = 2.5   # 名前だけの呼びかけとみなす発話の長さ（秒）の上限
     SPOT_CONF = 0.9  # Vosk の自信がこれより低ければ、名前とみなさない
 
@@ -1050,7 +1062,12 @@ class Ears:
             self.on_listen(rough)
         text = rough
         if self.transcriber:
-            better = self.transcriber(audio, self.rate)
+            peak = loudest(audio)
+            if peak < self.MIN_LOUD:   # 遠い声・ささやき: Whisper でも聞き取れず、作り話の元になる
+                print(f"[耳] 声が小さいので書き起こしません（いちばん大きい所 {peak:.3f}）")
+                better = ""
+            else:
+                better = self.transcriber(audio, self.rate)
             self.timing["stt"] = time.monotonic() - t_end
             if better is not None:  # "" は「声ではなかった」。Vosk の当て推量は使わない
                 text = better

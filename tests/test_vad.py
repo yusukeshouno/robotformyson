@@ -64,15 +64,26 @@ def test_ears_with_vad_sends_quiet_voice_and_keeps_rough_text():
                    transcriber=lambda pcm, rate: sent.append(len(pcm)) or "",
                    segmenter=vad.Segmenter(LoudVAD()))
     ears.on_unclear = unclear.append
-    for c in [chunk(50)] * 5 + [chunk(500)] * 4 + [chunk(50)] * 8:
+    for c in [chunk(50)] * 5 + [chunk(2000)] * 4 + [chunk(50)] * 8:
         assert ears.accept(c) is None
     assert len(sent) == 1 and unclear == ["うん"]           # Whisper が空でも Vosk の当て推量を渡す
+
+
+def test_ears_does_not_send_too_quiet_voice():
+    sent, unclear = [], []
+    ears = cv.Ears(rate=16000, gate=MicGate(tail=0), recognizer=FakeRec(),
+                   transcriber=lambda pcm, rate: sent.append(len(pcm)) or "こんにちは",
+                   segmenter=vad.Segmenter(LoudVAD()))
+    ears.on_unclear = unclear.append
+    for c in [chunk(50)] * 5 + [chunk(500)] * 4 + [chunk(50)] * 8:   # 0.015: 遠い声
+        assert ears.accept(c) is None
+    assert sent == [] and unclear == ["うん"]
 
 
 def test_ears_with_vad_falls_back_to_vosk_when_whisper_down():
     ears = cv.Ears(rate=16000, gate=MicGate(tail=0), recognizer=FakeRec(),
                    transcriber=lambda pcm, rate: None, segmenter=vad.Segmenter(LoudVAD()))
-    out = [ears.accept(c) for c in [chunk(500)] * 4 + [chunk(50)] * 8]
+    out = [ears.accept(c) for c in [chunk(2000)] * 4 + [chunk(50)] * 8]
     assert "うん" in out
 
 
