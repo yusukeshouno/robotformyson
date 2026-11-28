@@ -128,26 +128,57 @@ class Engine:
             self.model = model or "large-v3-turbo"
             self.fw = WhisperModel(self.model, compute_type="int8")
 
-    def transcribe(self, audio):
-        """(文字, 自信がいちばんある区切りの情報) を返す。"""
+    def transcribe(self, audio, segments=False, prompt=None):
+        """(文字, 自信がいちばんある区切りの情報) を返す。segments=True なら (文字, (残した区切り, 全部の区切り))。"""
+        prompt = PROMPT if prompt is None else prompt
         with self.lock:
             if self.kind == "mlx":
                 r = self.mlx.transcribe(audio, path_or_hf_repo=self.model, language="ja",
                                         temperature=0.0, condition_on_previous_text=False,
-                                        initial_prompt=PROMPT, verbose=None)
+                                        initial_prompt=prompt or None, verbose=None)
                 segs = [dict(s) for s in r.get("segments", [])]
             else:
                 out, _ = self.fw.transcribe(audio, language="ja", beam_size=1, temperature=0.0,
-                                            condition_on_previous_text=False, initial_prompt=PROMPT,
+                                            condition_on_previous_text=False, initial_prompt=prompt or None,
                                             vad_filter=False)
                 segs = [{"text": s.text, "no_speech_prob": s.no_speech_prob,
                          "avg_logprob": s.avg_logprob, "compression_ratio": s.compression_ratio}
                         for s in out]
         kept = [s for s in segs if keep_segment(s)]
-        return "".join(s["text"] for s in kept), kept
+        text = "".join(s["text"] for s in kept)
+        return (text, (kept, segs)) if segments else (text, kept)
 
 
-def make_handler(engine):
+class Saver:
+    """聞き取りの精度を調べるため、届いた音と結果を Mac の中に残す（--save-dir を付けたときだけ）。
+
+    新しいものから keep 件だけ残し、古いものは消す。家の外には出さない。
+    残した音は tools/whisper_eval.py で、設定を変えて書き起こしなおせる。
+    """
+
+    def __init__(self, folder, keep=100):
+        import os
+        self.os, self.folder, self.keep = os, os.path.expanduser(folder), keep
+        os.makedirs(self.folder, exist_ok=True)
+        self.lock = threading.Lock()
+
+    def save(self, wav_bytes, info):
+        name = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+        with self.lock:
+            with open(self.os.path.join(self.folder, name + ".wav"), "wb") as f:
+                f.write(wav_bytes)
+            with open(self.os.path.join(self.folder, name + ".json"), "w", encoding="utf-8") as f:
+                json.dump(info, f, ensure_ascii=False, indent=1, default=float)
+            files = sorted(x for x in self.os.listdir(self.folder) if x.endswith(".wav"))
+            for old in files[:-self.keep] if len(files) > self.keep else []:
+                for ext in (".wav", ".json"):
+                    try:
+                        self.os.remove(self.os.path.join(self.folder, old[:-4] + ext))
+                    except OSError:
+                        pass
+
+
+def make_handler(engine, saver=None):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -169,18 +200,31 @@ def make_handler(engine):
             n = int(self.headers.get("Content-Length", 0))
             if n <= 0 or n > 20_000_000:
                 return self._send(400, {"error": "音がありません"})
+            data = self.rfile.read(n)
             try:
-                audio = read_wav(self.rfile.read(n))
+                audio = read_wav(data)
             except (ValueError, wave.Error, EOFError) as e:
                 return self._send(400, {"error": str(e)})
             t0 = time.monotonic()
-            if voiced_seconds(audio) < MIN_VOICE:
+            voiced = voiced_seconds(audio)
+            if voiced < MIN_VOICE:
                 print(f"[{len(audio) / RATE:4.1f}秒] 声がないので書き起こさない"
                       f"（いちばん大きい所 {loudest(audio):.4f}）", flush=True)
+                if saver:
+                    saver.save(data, {"skipped": "声がない", "voiced": voiced, "loudest": loudest(audio)})
                 return self._send(200, {"text": ""})
-            raw, kept = engine.transcribe(audio)
-            text = clean(raw, sure_name=name_is_sure(kept, voiced_seconds(audio)))
+            raw, kept = engine.transcribe(audio, segments=True) if saver else engine.transcribe(audio)
+            if saver:
+                kept, segs = kept
+            text = clean(raw, sure_name=name_is_sure(kept, voiced))
             print(f"[{len(audio) / RATE:4.1f}秒 → {time.monotonic() - t0:4.2f}秒] {text}", flush=True)
+            if saver:
+                saver.save(data, {"text": text, "raw": raw, "voiced": voiced, "loudest": loudest(audio),
+                                  "seconds": len(audio) / RATE,
+                                  "segments": [{k: v for k, v in sg.items()
+                                                if k in ("text", "no_speech_prob", "avg_logprob",
+                                                         "compression_ratio", "start", "end")}
+                                               for sg in segs]})
             self._send(200, {"text": text})
 
         def log_message(self, *args):
@@ -196,11 +240,17 @@ def main():
     ap.add_argument("--engine", choices=["mlx", "faster"], default="mlx",
                     help="mlx = Apple シリコンの Mac / faster = ほかのパソコン")
     ap.add_argument("--model", default=None, help="モデル名（ふつうは large-v3-turbo）")
+    ap.add_argument("--save-dir", default=None,
+                    help="届いた音と結果を残すフォルダ（聞き取りの精度を調べるとき。例 ~/imo-heard）")
+    ap.add_argument("--save-keep", type=int, default=100, help="残す件数（古いものから消す）")
     args = ap.parse_args()
     print("モデルを読みこんでいます（初回はダウンロードで数分かかります）…", flush=True)
     engine = Engine(args.engine, args.model)
     print(f"イモの耳: http://{args.host}:{args.port}  ({engine.kind}, {engine.model})", flush=True)
-    ThreadingHTTPServer((args.host, args.port), make_handler(engine)).serve_forever()
+    saver = Saver(args.save_dir, args.save_keep) if args.save_dir else None
+    if saver:
+        print(f"届いた音を {saver.folder} に {saver.keep} 件まで残します", flush=True)
+    ThreadingHTTPServer((args.host, args.port), make_handler(engine, saver)).serve_forever()
 
 
 if __name__ == "__main__":
