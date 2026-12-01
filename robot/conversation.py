@@ -913,6 +913,7 @@ class Ears:
         # あれば Vosk より小さな声に強い。Vosk は Whisper が使えないときの文字の係になる。
         self.segmenter = segmenter
         self.async_stt = False       # listen() のときは書き起こしを別のスレッドで（耳を止めない）
+        self.enroll_hint = None      # () -> 顔の登録中か（Vosk の「うん」「ちがう」が要るので休まない）
         self._jobs, self._done = queue.Queue(), queue.Queue()
         self._worker = None
         self._rough = []
@@ -1054,8 +1055,11 @@ class Ears:
         audio = self.segmenter.feed(pcm_bytes)
         if self.segmenter.speaking and not was_speaking and self.on_speech:
             self.on_speech()
-        # Vosk は重いので、だれかが話している間だけ動かす（Pi 4 の CPU が足りず、音の処理がおくれていた）
-        if self.segmenter.speaking or audio is not None:
+        # Vosk は重いので、だれかが話している間だけ動かす（Pi 4 の CPU が足りず、音の処理がおくれていた）。
+        # 書き起こし（Whisper）が使えて、音がたまっているときは休む（文字は Whisper が作る）
+        catching_up = (self.transcriber is not None and self.q.qsize() > self.CATCH_UP
+                       and not (self.enroll_hint and self.enroll_hint()))
+        if (self.segmenter.speaking or audio is not None) and not catching_up:
             chunks = list(self.segmenter.buf) if not was_speaking else [pcm_bytes]  # 話しはじめは前の音から
             for c in chunks:
                 if self.rec.AcceptWaveform(c):
@@ -1147,7 +1151,10 @@ class Ears:
         return self.process((self.gate.epoch, pcm_bytes))
 
     STALL = 10.0        # マイクの音がこの秒数こなければ、録音を開きなおす
-    BACKLOG = 30        # 処理が追いつかず、たまった音がこれ以上なら古い音を捨てる（3秒ぶん）
+    BACKLOG = 80        # 処理が追いつかず、たまった音がこれ以上なら古い音を捨てる（8秒ぶん）
+    # 捨てると話の途中で区切りがやり直しになり、言葉がくずれる。少しおくれても捨てないほうがよい。
+    # たまった音がこれ以上のあいだは Vosk の当て推量を休み、声の区切り（Silero VAD）だけで追いつく
+    CATCH_UP = 8
     HEARTBEAT = 300.0   # この秒数ごとに「耳は動いている」とログに出す
 
     capture_cmd = None   # 例 ["arecord", ...]。あれば録音を別のプログラムにまかせる（下の _capture）
@@ -1293,6 +1300,7 @@ class Conversation:
             ears.on_listen = self._on_listen
             ears.on_unclear = self._on_unclear
             ears.on_speech = self._on_speech
+            ears.enroll_hint = lambda: bool(self.enroll and self.enroll.active)
 
     def _expecting(self):
         """いま話しかけられていそうか（顔が見える・返事のすぐあと・顔の登録中）。"""
