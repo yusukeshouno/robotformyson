@@ -145,3 +145,24 @@ def test_vad_state_is_reset_while_idle():
         seg.feed(chunk)
     assert V.resets > start                      # 静かなあいだに記憶を消した
     assert seg.stats() == (0.0, 0.0)
+
+
+def test_ears_transcribes_in_background_without_blocking():
+    import threading
+    import time
+    release = threading.Event()
+
+    def slow(pcm, rate):
+        release.wait(2)
+        return "こんにちは"
+
+    ears = cv.Ears(rate=16000, gate=MicGate(tail=0), recognizer=FakeRec(),
+                   transcriber=slow, segmenter=vad.Segmenter(LoudVAD()))
+    ears.async_stt = True
+    threading.Thread(target=ears._stt_worker, daemon=True).start()
+    t = time.monotonic()
+    for c in [chunk(50)] * 5 + [chunk(2000)] * 4 + [chunk(50)] * 8 + [chunk(50)] * 20:
+        assert ears.accept(c) is None          # 書き起こしを待たずに、次の音を受けとれる
+    assert time.monotonic() - t < 1.0
+    release.set()
+    assert ears._done.get(timeout=2) == "こんにちは"

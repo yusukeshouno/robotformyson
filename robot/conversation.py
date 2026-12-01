@@ -507,7 +507,7 @@ class OllamaBrain(_BrainBase):
             "stream": True,
             "keep_alive": KEEP_ALIVE,
             # 短い会話なので記憶する長さ(num_ctx)を絞ってメモリを節約する
-            "options": {"num_predict": 200, "temperature": 0.7, "num_ctx": 4096},
+            "options": {"num_predict": 300, "temperature": 0.7, "num_ctx": 4096},
         }
         if self._caps and "thinking" in self._caps:
             body["think"] = False  # 子どもとの会話では考えこまず、すぐ答える
@@ -912,6 +912,9 @@ class Ears:
         # segmenter: 話しはじめ・終わりを見つける係（robot.vad.Segmenter、Silero VAD）。
         # あれば Vosk より小さな声に強い。Vosk は Whisper が使えないときの文字の係になる。
         self.segmenter = segmenter
+        self.async_stt = False       # listen() のときは書き起こしを別のスレッドで（耳を止めない）
+        self._jobs, self._done = queue.Queue(), queue.Queue()
+        self._worker = None
         self._rough = []
         self.gate = gate or MicGate()
         # transcriber(pcm_bytes, rate) -> 文字 / ""（声ではない）/ None（使えない）。Mac の Whisper など。
@@ -945,7 +948,7 @@ class Ears:
 
     # これより小さい音（30ms ごとの大きさの最大、0〜1）は書き起こしに送らない。
     # 2026-11-28 実際の音27件で、0.03 未満はどのモデルでも聞き取れず、聞き取れたのはほぼ 0.26 以上（最小 0.068）
-    MIN_LOUD = float(os.environ.get("ROBOT_MIN_LOUD", "0.04"))
+    MIN_LOUD = float(os.environ.get("ROBOT_MIN_LOUD", "0.03"))
     # 区切った音（前後の余白 約1.2秒を含む）がこれより短いと、ちゃんとした言葉ではないとみる
     WEAK_SECONDS = 1.6
     SPOT_MAX = 2.5   # 名前だけの呼びかけとみなす発話の長さ（秒）の上限
@@ -1072,6 +1075,26 @@ class Ears:
         self.timing = {"end": t_end, "lag": self.lag, "stt": 0.0}
         if self.on_listen:
             self.on_listen(rough)
+        if self.transcriber and self.async_stt:
+            # 書き起こし（Mac まで 0.4〜2秒）を待つあいだも、耳は次の音を聞きつづける。
+            # 前はここで待っていたので音がたまり、「処理がおくれています」で捨てられて言葉がくずれていた
+            self._jobs.put((epoch, audio, rough, spotted, t_end))
+            return None
+        return self._finish(epoch, audio, rough, spotted, t_end)
+
+    def _stt_worker(self):
+        while True:
+            job = self._jobs.get()
+            try:
+                text = self._finish(*job)
+            except Exception as e:
+                print(f"[耳] 書き起こしのエラー: {e}")
+                text = None
+            if text:
+                self._done.put(text)
+
+    def _finish(self, epoch, audio, rough, spotted, t_end):
+        """区切った音を文字にする（Whisper、だめなら Vosk の当て推量）。"""
         text = rough
         if self.transcriber:
             peak = loudest(audio)
@@ -1183,6 +1206,10 @@ class Ears:
         - ときどき、耳が動いていることと、たまっている音の数をログに出す
         """
         last_beat = time.monotonic()
+        if self.transcriber and self.segmenter and self._worker is None:
+            self.async_stt = True
+            self._worker = threading.Thread(target=self._stt_worker, daemon=True)
+            self._worker.start()
         while True:
             try:
                 with self._capture():
@@ -1220,6 +1247,8 @@ class Ears:
                         text = self.process(item)
                         if text:
                             yield text
+                        while not self._done.empty():   # 別のスレッドで書き起こしおえた言葉
+                            yield self._done.get_nowait()
             except Exception as e:  # 録音が止まった・デバイスが抜けた
                 print(f"[耳] 録音のエラー: {e}。2秒後に開きなおします")
                 time.sleep(2)
