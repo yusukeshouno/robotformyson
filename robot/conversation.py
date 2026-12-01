@@ -50,15 +50,16 @@ SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にい�
 - 返事は短く、1〜2文（40文字くらいまで）。声に出して読み上げるので、記号・絵文字・箇条書き・英字は使わないでください。
 - やさしく明るい話し言葉で。むずかしい言葉は、子どもにわかる言葉に言いかえてください。
 - 返事の先頭に、今の気持ちを [neutral] [joy] [sad] [angry] [surprise] [love] [laugh] [shy] [excited] [confused] のどれか1つで付けてください。laugh はおもしろいとき、shy はほめられて照れるとき、excited はわくわくするとき、confused はよくわからないときです。angry はふざけて怒ってみせるときだけ使います。
-- 画像が付いているときは、あなたの目（カメラ）に今うつっているものです。
+- 画像が付いているときは、あなたの目（カメラ）に今うつっているものです。子どもが見えるものについて聞いていないときは、画像のことは話さないでください。
 - 火・刃物・薬・高いところ・知らない人について行くなど、危ないことは「おうちの人に聞いてね」と伝えてください。こわい話や大人向けの話はしません。
 - 住所や学校の名前などの個人情報は聞かないでください。言われても、くり返したり覚えたりしないでください。
-- 音声認識の聞きまちがいで、意味が通らない文が届くことがあります。そのときは「もういっかい言って？」と聞き返してください。
+- 子どもの言葉は音声認識で文字にしているので、ところどころ聞きまちがいがあります。だいたい分かれば、言いたいことを推しはかって、そのまま会話を続けてください。まったく意味が分からないときだけ「もういっかい言って？」と聞き返してください。
+- 前の話の続きのときは、前の話をふまえて答えてください。
 - 「はい」か「いいえ」で答えられる質問には、返事の最初に「うん」か「ううん」をはっきり言ってください。
 - わからないことは、わからないと言ってください。"""
 
 # この言葉が入っていたら、カメラの画像をいっしょに送る
-LOOK_WORDS = ("これ", "それ", "見て", "みて", "見える", "みえる", "だれ", "誰",
+LOOK_WORDS = ("見て", "みて", "見える", "みえる", "だれ", "誰",
               "何色", "なにいろ", "持って", "もって")
 
 # [joy] のような感情タグ。小さなモデルは全角の［］【】や大文字で書くこともある
@@ -304,8 +305,14 @@ def yes_no(answer):
     return None
 
 
+# 「これ」「それ」だけでは見てほしいとは限らない（「どうして それが わかったの」など）。
+# 「これ なに？」「それ だれ？」「これ みて」のときだけ
+_LOOK_THIS = re.compile(r"(これ|それ|あれ|こっち)(は|って|わ)?(なに|なん|何|だれ|誰|みて|見て|みえ|見え|どう)")
+
+
 def wants_look(text):
-    return contains_any(text, LOOK_WORDS)
+    t = normalize(text).replace(" ", "").replace("　", "")
+    return bool(_LOOK_THIS.search(t)) or contains_any(text, LOOK_WORDS)
 
 
 # ---------------------------------------------------------------- 考える
@@ -560,7 +567,10 @@ class OllamaBrain(_BrainBase):
         if stream.unsafe:
             print(f"[会話] 安全のため、とちゅうで止めました: {stream.raw}")
         if not stream.sentences:
-            return stream.emotion, ""
+            # 決まった形で文が取り出せなかった: 生の出力をログに残し、ふつうの読み方で取り出してみる
+            print(f"[会話] 返事の形が読めませんでした: {stream.raw[:300]!r}")
+            _, rest = expression.parse(_THINK_RE.sub("", stream.raw))
+            return stream.emotion, _TAG_RE.sub("", _SPEC_RE_ANY.sub("", rest)).split("{")[0]
         return stream.emotion, stream
 
     @staticmethod
@@ -936,6 +946,8 @@ class Ears:
     # これより小さい音（30ms ごとの大きさの最大、0〜1）は書き起こしに送らない。
     # 2026-11-28 実際の音27件で、0.03 未満はどのモデルでも聞き取れず、聞き取れたのはほぼ 0.26 以上（最小 0.068）
     MIN_LOUD = float(os.environ.get("ROBOT_MIN_LOUD", "0.04"))
+    # 区切った音（前後の余白 約1.2秒を含む）がこれより短いと、ちゃんとした言葉ではないとみる
+    WEAK_SECONDS = 1.6
     SPOT_MAX = 2.5   # 名前だけの呼びかけとみなす発話の長さ（秒）の上限
     SPOT_CONF = 0.9  # Vosk の自信がこれより低ければ、名前とみなさない
 
@@ -1063,6 +1075,8 @@ class Ears:
         text = rough
         if self.transcriber:
             peak = loudest(audio)
+            # 小さい・短い音（物音・遠くの声・イモ自身の声の残り）は、聞きとれなくても「？」を出さない
+            weak = peak < self.MIN_LOUD or len(audio) / 2 / self.rate < self.WEAK_SECONDS
             if peak < self.MIN_LOUD:   # 遠い声・ささやき: Whisper でも聞き取れず、作り話の元になる
                 print(f"[耳] 声が小さいので書き起こしません（いちばん大きい所 {peak:.3f}）")
                 better = ""
@@ -1075,7 +1089,7 @@ class Ears:
                     print(f"[耳] 名前だけ聞こえた（Vosk: {spotted}）")
                     text = spotted
                 if not text and self.on_unclear:
-                    self.on_unclear(rough)
+                    self.on_unclear(rough, weak)
         if text and self.gate.is_open() and self.gate.epoch == epoch:
             return text
         return None
@@ -1224,6 +1238,7 @@ class Conversation:
     """聞いて・考えて・話す。顔への指示は events に積み、表示側が毎フレーム取り出す。"""
 
     FOLLOW_UP = 15.0  # 返事のあとこの秒数は、顔が見えなくても続けて聞く
+    FOLLOW_UP_QUESTION = 30.0  # イモが質問で終わったときは長めに（子どもは考えてから答える）
 
     def __init__(self, brain, voice=None, ears=None, get_image=None, is_attended=None,
                  wake_words=(), faces=None, memory=None, language=None):
@@ -1242,6 +1257,7 @@ class Conversation:
         self.is_sleeping = None           # () -> 眠っているか。眠っているあいだは名前を呼ばれたときだけ返事
         self.events = queue.Queue()
         self.last_reply = 0.0
+        self.asked = False   # 最後の返事が「？」で終わったか
         self._speak_lock = threading.Lock()
         self._thinking = False
         if ears is not None:
@@ -1254,7 +1270,7 @@ class Conversation:
         if self.asleep():
             return False
         return bool((self.enroll and self.enroll.active)
-                    or time.monotonic() - self.last_reply < self.FOLLOW_UP
+                    or time.monotonic() - self.last_reply < self.follow_up()
                     or (self.is_attended and self.is_attended()))
 
     def _on_speech(self):
@@ -1272,10 +1288,13 @@ class Conversation:
             # 「聞いて考えはじめた」顔。まだ返事するか分からないので、前の返事の字幕は消さない
             self.events.put(("listen", 4))
 
-    def _on_unclear(self, rough=""):
+    def _on_unclear(self, rough="", weak=False):
         """声はしたけれど聞き取れなかった。待っている相手に分かるようにする。
 
         顔の登録で「あってる？」と聞いたあとは、Vosk が「うん」「ちがう」と聞いていればそれを使う。
+        weak: 小さい・短い音だった。話しかけられたとは言えないので「？」は出さず、考える顔をやめるだけ
+        （前は物音やイモ自身の声の残りにも「ん？ もういっかい いって？」と出し、こちらが話していないのに
+        聞き返されて、会話がちぐはぐになっていた）。
         """
         thinking, self._thinking = self._thinking, False
         called = bool(rough and self.wake_words and is_called(rough, self.wake_words))
@@ -1291,6 +1310,8 @@ class Conversation:
             self.handle(rough)
         elif self.enroll and self.enroll.active:  # 名前を待っている: 声と字幕で聞きなおす（何回かまで）
             self.enroll.on_unclear(self._answer)
+        elif thinking and weak:
+            self.events.put(("neutral", 0.5))
         elif thinking:  # 聞き取れなかったことを、はっきり見せる（？の顔と字幕）
             print("[聞きとれず] もういっかい たのむ")
             self.events.put(("unclear", 0))
@@ -1307,7 +1328,8 @@ class Conversation:
         heard = queue.Queue()
         threading.Thread(target=self._reply_loop, args=(heard,), daemon=True).start()
         if getattr(self.ears, "on_unclear", None):  # 「聞きとれず」も返事と同じスレッドで（順番がまざらないように）
-            self.ears.on_unclear = lambda rough="": heard.put((self._on_unclear, rough))
+            self.ears.on_unclear = lambda rough="", weak=False: heard.put(
+                (lambda r: self._on_unclear(r, weak), rough))
         for text in self.ears.listen():
             heard.put((self.handle, text))
 
@@ -1331,9 +1353,13 @@ class Conversation:
             return False
         if len(text) < 2:
             return False
-        if time.monotonic() - self.last_reply < self.FOLLOW_UP:
+        if time.monotonic() - self.last_reply < self.follow_up():
             return True
         return self.is_attended is None or self.is_attended()
+
+    def follow_up(self):
+        """返事のあと、顔が見えなくても続けて聞く秒数。イモが聞き返したあとは長めに待つ。"""
+        return self.FOLLOW_UP_QUESTION if self.asked else self.FOLLOW_UP
 
     def handle(self, text):
         if not self.should_reply(text):
@@ -1377,6 +1403,7 @@ class Conversation:
             self.events.put(("uncompose", 1.5))
         self.events.put((emotion, 1.5))
         self.last_reply = time.monotonic()
+        self.asked = answer.rstrip().endswith(("？", "?"))
         return emotion, answer
 
     def _show_reply(self, emotion, spec, answer):
@@ -1533,6 +1560,7 @@ class Conversation:
         self._speak(text)
         self.events.put((emotion, 1.5))
         self.last_reply = time.monotonic()
+        self.asked = text.rstrip().endswith(("？", "?"))
 
     def who(self):
         """いま話している（見えている）人の呼び名。わからなければ None。"""

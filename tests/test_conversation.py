@@ -610,3 +610,26 @@ def test_overheard_name_as_a_thing_is_ignored():
     c = cv.Conversation(FixedBrain(), wake_words=("イモ",), is_attended=lambda: False)
     assert not c.should_reply("イモが増えてきまして")
     assert c.should_reply("イモ、おはよう")
+
+
+def test_weak_unclear_sound_does_not_ask_again():
+    c = cv.Conversation(FixedBrain(), wake_words=("イモ",), is_attended=lambda: True)
+    c._thinking = True
+    c._on_unclear("", weak=True)
+    assert "caption" not in [e for e, _ in c.poll()]
+    c._thinking = True
+    c._on_unclear("", weak=False)
+    assert ("caption", "ん？ もういっかい いって？") in c.poll()
+
+
+def test_waits_longer_after_asking_a_question(monkeypatch):
+    c = cv.Conversation(FixedBrain(), wake_words=("イモ",), is_attended=lambda: False)
+    c.last_reply, c.asked = cv.time.monotonic() - 20, True
+    assert c.should_reply("あかいの")
+    c.asked = False
+    assert not c.should_reply("あかいの")
+
+
+def test_wants_look_needs_this_with_a_question():
+    assert cv.wants_look("これ なに？") and cv.wants_look("それ だれ") and cv.wants_look("これみて")
+    assert not cv.wants_look("イモは足元からどうしてそれが分かったの")
