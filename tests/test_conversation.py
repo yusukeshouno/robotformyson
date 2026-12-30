@@ -74,6 +74,7 @@ def test_simple_brain_notice_then_aizuchi():
 class FakeOllama:
     def __init__(self, reply="[joy] こんにちは！", caps=("completion", "vision")):
         self.reply, self.caps, self.requests = reply, list(caps), []
+        self.replies = []   # 順番に返す返事（なくなったら reply）
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -100,7 +101,7 @@ class FakeOllama:
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson")
                     self.end_headers()
-                    r = outer.reply
+                    r = outer.replies.pop(0) if outer.replies else outer.reply
                     for i in range(0, len(r), 3):
                         part = {"message": {"role": "assistant", "content": r[i:i + 3]}, "done": False}
                         self.wfile.write(json.dumps(part).encode() + b"\n")
@@ -590,7 +591,7 @@ def test_ollama_late_face_parts_reach_conversation(monkeypatch):
         assert conv.handle("あそぼう") == ("joy", "うん！ いいよ。")
         assert voice.said == ["うん！", "いいよ。"]
         assert "compose" in [e for e, _ in conv.poll()]
-        assert brain.history[-1]["content"].startswith("[joy] うん！ いいよ。 {")
+        assert brain.history[-1]["content"].endswith("[joy] うん！ いいよ。")
     finally:
         srv.close()
 
@@ -633,3 +634,33 @@ def test_waits_longer_after_asking_a_question(monkeypatch):
 def test_wants_look_needs_this_with_a_question():
     assert cv.wants_look("これ なに？") and cv.wants_look("それ だれ") and cv.wants_look("これみて")
     assert not cv.wants_look("イモは足元からどうしてそれが分かったの")
+
+
+def test_empty_reply_is_retried_with_shorter_history():
+    srv = FakeOllama(reply="[joy] {目:happy 口:smile} きょうは いいてんき！")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        for i in range(4):
+            brain.reply(f"その{i}")
+        srv.requests.clear()
+        srv.replies = [" " * 300, "[joy] かんがえなおしたよ。"]
+        got = []
+        assert brain.reply("ねえ", on_sentence=lambda e, sp, t: got.append(t)) == ("joy", "かんがえなおしたよ。")
+        assert [t for t in got if t] == ["かんがえなおしたよ。"]
+        sizes = [len(b["messages"]) for p, b in srv.requests if p == "/api/chat"]
+        assert sizes == [10, 6]                        # 指示 + 履歴 + 今回
+        assert not any("{" in m["content"] for m in brain.history)   # 顔の部品は残さない
+    finally:
+        srv.close()
+
+
+def test_filler_is_varied_and_never_kept_in_history():
+    srv = FakeOllama(reply=" ")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        got = [brain.reply("ねえ") for _ in range(6)]
+        assert all(e == "confused" and a in brain.EMPTY for e, a in got)
+        assert all(a != b for a, b in zip(got, got[1:]))
+        assert brain.history == []
+    finally:
+        srv.close()

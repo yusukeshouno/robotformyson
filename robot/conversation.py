@@ -339,6 +339,8 @@ class BrainError(Exception):
 
 class _BrainBase:
     vision = True  # 画像を見られるか
+    EMPTY = ("うーん、ことばが でてこなかった。", "あれれ、あたまが まっしろに なっちゃった。",
+             "えっと、なんて いおうかな。ちょっと まよっちゃった。", "むむむ、うまく かんがえが まとまらないや。")
     STALE = 1800.0  # この秒数だまっていたら、前の会話の細かいところは忘れる
 
     def __init__(self, name, max_turns):
@@ -347,6 +349,7 @@ class _BrainBase:
         self.max_turns = max_turns
         self.history = []
         self.last_turn = None     # 最後に話した時刻（time.monotonic）
+        self._pick = Picker()
         self.variety = None       # variety.Variety（同じ言い方をくり返さないための伝言）/ None
         self.fallback = None  # つながらないときに代わりに答える頭脳（SimpleBrain）
         self.face_parts = True  # 返事のたびに、顔の部品の組み合わせも考えてもらう
@@ -385,14 +388,17 @@ class _BrainBase:
             answer = shorten(clean_for_speech(answer))
         self.last_face = spec if self.face_parts else None
         if not answer:
-            emotion, answer = "surprise", "えっと、もういっかい いって？"
+            # 考えられなかったときの つなぎの言葉。履歴に残すとモデルがまねして、ずっとこればかり言う
+            # （2026-12-30 の記録では、返事の半分が「えっと、もういっかい いって？」だった）
+            print("[会話] 返事が空でした。つなぎの言葉で答えます（履歴には残しません）")
+            return "confused", self._pick("empty", self.EMPTY)
         if self.variety:
             self.variety.add(answer)
         # 履歴は文字だけ残す（画像は毎回送り直さない）
         note = "（カメラの画像つき）" if image_jpeg else ""
+        # 顔の部品 {目:…} も残さない: 履歴に並ぶと gemma4:12b が空の返事を出しやすくなる
         self.history += [{"role": "user", "content": text + note},
-                         {"role": "assistant", "content": f"[{emotion}] " + answer
-                          + (" " + expression.to_text(self.last_face) if self.last_face else "")}]
+                         {"role": "assistant", "content": f"[{emotion}] {answer}"}]
         self.history = self.history[-2 * self.max_turns:]
         return emotion, answer
 
@@ -471,6 +477,7 @@ class OllamaBrain(_BrainBase):
         super().__init__(name, max_turns)
         self.model, self.url, self.timeout = model, url.rstrip("/"), timeout
         self._caps = None
+        self._last_ok = -1e9      # 最後にちゃんと返事が作れた時刻
         self._probe()
 
     # Ollama の能力（画像・考える機能）を問い合わせる。つながらなければ後でやり直す
@@ -525,12 +532,28 @@ class OllamaBrain(_BrainBase):
                              offline=True)
         if self._caps is None:
             self._probe()
-        user = {"role": "user", "content": self.with_notes(text)}
+        # 空の返事が出たら、履歴を短くしてすぐ考えなおす（履歴の並び方しだいで、文字のない返事になることがある）
+        note = self.with_notes(text)
+        result = ("confused", "")
+        for keep in dict.fromkeys((len(self.history), min(4, len(self.history)), 0)):
+            history = self.history[len(self.history) - keep:]
+            result = self._attempt(note, image_jpeg, history, on_sentence)
+            if result[1]:
+                break
+            print(f"[会話] 返事が空でした（履歴 {keep // 2}往復）")
+        return result
+
+    EMPTY_PARTS = 25      # 文字のない出力がこれだけ続いたら、待たずに考えなおす
+    QUIET = 8.0           # モデルが読みこみずみなのに、この秒数なにも来なければ考えなおす
+
+    def _attempt(self, note, image_jpeg, history, on_sentence):
+        """1回考える。(感情, SentenceStream か 文字)。空なら 2つ目が ""。"""
+        user = {"role": "user", "content": note}
         if image_jpeg:
             user["images"] = [base64.standard_b64encode(image_jpeg).decode()]
         body = {
             "model": self.model,
-            "messages": [{"role": "system", "content": self.system_prompt()}] + self.history + [user],
+            "messages": [{"role": "system", "content": self.system_prompt()}] + history + [user],
             # 少しずつ受けとり、1文できたらすぐ話す（全部できるのを待たない）
             "stream": True,
             "keep_alive": KEEP_ALIVE,
@@ -560,9 +583,10 @@ class OllamaBrain(_BrainBase):
                         print(f"[会話] 文を話せませんでした（{e}）")
 
         t0 = time.monotonic()
-        t_first = None
+        t_first, empty = None, 0
+        warm = history and time.monotonic() - self._last_ok < 3600
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with urllib.request.urlopen(req, timeout=self.QUIET if warm else self.timeout) as r:
                 for line in r:   # 1行に1つの JSON（"done": true で終わり）
                     if not line.strip():
                         continue
@@ -571,7 +595,11 @@ class OllamaBrain(_BrainBase):
                         raise BrainError("sad", "ごめんね、うまく かんがえられなかった。")
                     if t_first is None:
                         t_first = time.monotonic() - t0
-                    give(stream.feed(part.get("message", {}).get("content", "")))
+                    chunk = part.get("message", {}).get("content", "")
+                    empty = 0 if chunk.strip() else empty + 1
+                    if empty >= self.EMPTY_PARTS and not stream.sentences:
+                        return stream.emotion, ""
+                    give(stream.feed(chunk))
                     if part.get("done"):
                         self._log_stats(part, t_first)
                     if stream.finished or part.get("done"):
@@ -584,6 +612,9 @@ class OllamaBrain(_BrainBase):
             print(f"[会話] Ollama エラー {e.code}: {e.read().decode('utf-8', 'ignore')[:200]}")
             raise BrainError("sad", "ごめんね、うまく かんがえられなかった。")
         except (OSError, ValueError) as e:  # つながらない・時間切れ・途中で切れた
+            if warm and isinstance(e, TimeoutError) and not stream.sentences:
+                print(f"[会話] {self.QUIET:.0f}秒 なにも来ないので、考えなおします")
+                return stream.emotion, ""
             if stream.sentences:   # もう話しはじめていれば、そこまでを返事にする
                 print(f"[会話] Ollama の返事が途中で切れました（{e}）")
                 return stream.emotion, stream
@@ -600,6 +631,7 @@ class OllamaBrain(_BrainBase):
             print(f"[会話] 返事の形が読めませんでした: {stream.raw[:300]!r}")
             _, rest = expression.parse(_THINK_RE.sub("", stream.raw))
             return stream.emotion, _TAG_RE.sub("", _SPEC_RE_ANY.sub("", rest)).split("{")[0]
+        self._last_ok = time.monotonic()
         return stream.emotion, stream
 
     @staticmethod

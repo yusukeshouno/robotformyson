@@ -51,6 +51,16 @@ def main():
     brain.variety = None if args.plain else variety.Variety()
     brain.extra_system = lambda: personality.hint("curious")
     brain._log_stats = lambda *a: None
+    empties = [0]
+    if hasattr(brain, "_attempt"):
+        attempt = brain._attempt
+
+        def counted(*a):
+            out = attempt(*a)
+            empties[0] += not out[1]
+            return out
+        brain._attempt = counted
+    faces = 0
     brain.reply("こんにちは")      # 読みこみの時間を数えない
     brain.history.clear()
     answers, firsts, totals = [], [], []
@@ -64,6 +74,7 @@ def main():
         totals.append(time.monotonic() - t0)
         firsts += first
         answers.append(a)
+        faces += bool(brain.last_face)
         print(f"Q {q}\nA [{emotion}] {a}")
     heads, tails = collections.Counter(), collections.Counter()
     for a in answers:
@@ -76,6 +87,7 @@ def main():
     print(f"終わり方の種類 {len(tails)}/{sum(tails.values())}  多い: {tails.most_common(4)}")
     print(f"？で終わる返事 {sum(a.rstrip().endswith(('？', '?')) for a in answers)}/{n}"
           f"  平均 {sum(map(len, answers)) / n:.0f}文字")
+    print(f"空だった回数 {empties[0]} / 顔の部品つき {faces}/{n}")
     firsts.sort()
     print(f"1文目まで 中央 {firsts[len(firsts) // 2]:.1f}秒 最大 {firsts[-1]:.1f}秒 / 全部 平均 {sum(totals) / n:.1f}秒")
 

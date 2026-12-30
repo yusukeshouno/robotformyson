@@ -116,7 +116,7 @@ def test_greets_by_name_when_friends(g, clock):
 
 def test_prompt_hint_changes_with_level(g, clock):
     g.switch_person("p1", "ゆうと")
-    assert "会ったばかり" in g.prompt_hint()
+    assert "なかよくなりはじめた" in g.prompt_hint()
     play_one_day(g, clock)
     clock.days(1)
     g.current.update(points=600, level=4)
