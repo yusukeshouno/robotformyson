@@ -96,6 +96,15 @@ class FakeOllama:
                 outer.requests.append((self.path, body))
                 if self.path == "/api/show":
                     self._send({"capabilities": outer.caps})
+                elif body.get("stream"):   # 本物と同じく、少しずつ（1行に1つの JSON）返す
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.end_headers()
+                    r = outer.reply
+                    for i in range(0, len(r), 3):
+                        part = {"message": {"role": "assistant", "content": r[i:i + 3]}, "done": False}
+                        self.wfile.write(json.dumps(part).encode() + b"\n")
+                    self.wfile.write(json.dumps({"message": {"content": ""}, "done": True}).encode() + b"\n")
                 else:
                     self._send({"message": {"role": "assistant", "content": outer.reply}})
 
@@ -257,7 +266,7 @@ def test_conversation_flow(monkeypatch):
     assert conv.handle("これ みて") == ("joy", "やあ！")
     assert brain.calls == [("これ みて", b"jpeg")]
     assert voice.said == ["やあ！"] and ears.mutes == [True, False]
-    assert [e for e, _ in conv.poll()] == ["heard", "think", "joy", "joy"]
+    assert [e for e, _ in conv.poll()] == ["ack", "heard", "think", "joy", "caption", "joy"]
 
 
 def test_conversation_only_replies_when_attended_or_called():
@@ -322,3 +331,305 @@ def test_speaker_name_kept_when_only_personality_in_system():
     assert "ゆうくん" in conv._with_speaker("こんにちは")
     brain.speaker_in_system = True
     assert conv._with_speaker("こんにちは") == "こんにちは"
+
+
+def test_ears_keep_running_while_replying():
+    """返事を考えているあいだも耳は止まらない（前は音がたまって捨てられていた）。"""
+    import threading
+    import time as _t
+    from robot.conversation import Conversation
+    gate = threading.Event()
+    listened = []
+
+    class Ears:
+        def listen(self):
+            for t in ("イモ ひとつめ", "イモ ふたつめ"):
+                listened.append(t)
+                yield t
+            gate.wait(2)
+
+    c = Conversation(brain=None, ears=Ears())
+    handled = []
+    c.handle = lambda t: (handled.append(t), _t.sleep(0.5))
+    c.start()
+    _t.sleep(0.2)
+    assert listened == ["イモ ひとつめ", "イモ ふたつめ"]  # 1つめの返事の途中でも2つめを聞けた
+    gate.set()
+
+
+def test_voicevox_voice_and_fallback(monkeypatch):
+    import numpy as np
+    import io as _io
+    import wave as _wave
+    buf = _io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+        w.writeframes(np.zeros(2400, np.int16).tobytes())
+    calls = []
+
+    def post(self, path, params, body=None, timeout=10):
+        calls.append((path, params))
+        if path == "/audio_query":
+            return b'{"speedScale": 1, "pitchScale": 0}'
+        return buf.getvalue()
+
+    monkeypatch.setattr(cv.VoicevoxVoice, "_post", post)
+    v = cv.VoicevoxVoice("http://mac:50021", speaker=3, play=False)
+    data, rate = v.synth("こんにちは")
+    assert rate == 24000 and len(data) == 2400
+    assert calls[0] == ("/audio_query", {"text": "こんにちは", "speaker": 3})
+
+    class JTalk:
+        def synth(self, text):
+            return np.ones(10, np.int16), 48000
+
+    def down(self, *a, **k):
+        raise OSError("no route")
+
+    monkeypatch.setattr(cv.VoicevoxVoice, "_post", down)
+    v = cv.VoicevoxVoice("http://mac:50021", fallback=JTalk(), play=False)
+    assert v.synth("やあ")[1] == 48000          # つながらなければ Open JTalk
+    assert v.synth("やあ")[1] == 48000          # しばらくは VOICEVOX を試さない
+
+
+def test_fix_name_accent():
+    q = {"accent_phrases": [
+        {"moras": [{"text": "イ"}, {"text": "モ"}, {"text": "ダ"}, {"text": "ヨ"}], "accent": 2},
+        {"moras": [{"text": "イ"}, {"text": "ヌ"}], "accent": 2}]}
+    cv.fix_name_accent(q, "イモ")
+    assert q["accent_phrases"][0]["accent"] == 1   # イ↘モだよ
+    assert q["accent_phrases"][1]["accent"] == 2   # ほかの言葉はそのまま
+
+
+def test_name_only_call_spotted_when_whisper_empty():
+    """「イモ」だけだと Whisper は空にしがち。Vosk の名前見張りが聞いていれば呼ばれたことにする。"""
+    import json as _json
+    import numpy as np
+
+    class Rec:
+        def __init__(self, text=""):
+            self.text = text
+        def AcceptWaveform(self, c):
+            return False
+        def Result(self):
+            return '{"text": ""}'
+        def FinalResult(self):
+            return _json.dumps({"text": self.text}, ensure_ascii=False)
+        def Reset(self):
+            pass
+
+    class Seg:
+        speaking = False
+        buf = []
+        def __init__(self):
+            self.n = 0
+        def feed(self, pcm):
+            self.n += 1
+            if self.n == 1:
+                self.speaking = True
+                self.buf = [pcm]
+                return None
+            self.speaking = False
+            return b"\0" * 16000 * 2   # 1秒の発話
+        def reset(self):
+            pass
+
+    ears = cv.Ears(None, recognizer=Rec(), transcriber=lambda a, r: "")
+    ears.segmenter = Seg()
+    ears.spot_name(cv.spot_words("イモ"), recognizer=Rec("芋"))
+    pcm = np.zeros(1600, np.int16).tobytes()
+    ep = ears.gate.epoch
+    assert ears.process((ep, pcm)) is None
+    assert ears.process((ep, pcm)) == "芋"
+
+
+def test_asleep_only_wakes_on_name():
+    c = cv.Conversation(brain=None, wake_words=("イモ",), is_attended=lambda: True)
+    c.is_sleeping = lambda: True
+    assert not c.should_reply("ボールは3種類")      # 顔が見えていても、眠っていたら返事しない
+    assert c.should_reply("芋")                      # 名前を呼ばれたら起きる
+    assert not c._expecting()
+    c.is_sleeping = lambda: False
+    assert c.should_reply("ボールは3種類")
+
+
+# ---------------------------------------------------------------- 作りながら話す
+def _stream_all(text, step=2, **kw):
+    st = cv.SentenceStream(**kw)
+    got = []
+    for i in range(0, len(text), step):
+        got += st.feed(text[i:i + step])
+    return st, got + st.finish()
+
+
+def test_sentence_stream_gives_sentences_one_by_one():
+    st, got = _stream_all("[excited] {目:star 口:laugh} すごい！ きょうりゅう だいすき！ もっと おしえて。")
+    assert st.emotion == "excited" and st.spec == {"eyes": "star", "mouth": "laugh"}
+    assert [g.strip() for g in got] == ["すごい！", "きょうりゅう だいすき！"]   # 2文まで
+    assert st.done and st.text == "すごい！ きょうりゅう だいすき！"
+
+
+def test_sentence_stream_waits_for_face_parts_and_next_char():
+    st = cv.SentenceStream()
+    assert st.feed("[joy] ") == []
+    assert st.feed("{目:happy") == []          # 顔の部品の途中
+    assert st.feed("} やあ！") == []            # 「！？」と続くかもしれない
+    assert st.feed("？ げんき") == ["やあ！？"]
+    assert st.finish() == [" げんき"]
+
+
+def test_sentence_stream_without_tag_or_parts():
+    st, got = _stream_all("こんにちは。", face_parts=False)
+    assert st.emotion == "neutral" and got == ["こんにちは。"]
+
+
+def test_sentence_stream_matches_shorten():
+    for raw in ["[joy] いち。に。さん。", "[joy] " + "あ" * 100, "[sad] ながい ぶん、" * 6 + "おわり。"]:
+        st, _ = _stream_all(raw, step=3)
+        assert st.text == cv.shorten(cv.clean_for_speech(cv.parse_reply(raw)[1]))
+
+
+def test_sentence_stream_stops_unsafe():
+    st, got = _stream_all("[joy] こんにちは。しね。")
+    assert [g.strip() for g in got] == ["こんにちは。"] and st.unsafe
+
+
+def test_ollama_streams_sentences():
+    srv = FakeOllama(reply="[joy] {目:happy 口:smile} やあ！ あそぼう。 もう一回。")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        got = []
+        emotion, answer = brain.reply("ねえ", on_sentence=lambda e, spec, t: got.append((e, t.strip())))
+        assert got == [("joy", "やあ！"), ("joy", "あそぼう。")]
+        assert (emotion, answer) == ("joy", "やあ！ あそぼう。") and brain.streamed
+        assert brain.last_face == {"eyes": "happy", "mouth": "smile"}
+        body = srv.requests[-1][1]
+        assert body["stream"] is True and body["keep_alive"] == cv.KEEP_ALIVE
+    finally:
+        srv.close()
+
+
+def test_ollama_stream_unsafe_first_sentence_is_replaced():
+    srv = FakeOllama(reply="[angry] しね。")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        got = []
+        assert brain.reply("ねえ", on_sentence=lambda *a: got.append(a)) == cv.SAFE_REPLY
+        assert got == []
+    finally:
+        srv.close()
+
+
+class ClipVoice(FakeVoice):
+    def synth(self, text):
+        return text, 16000
+
+    def play_audio(self, data, rate):
+        self.said.append(data)
+
+
+class StreamBrain:
+    vision = False
+    face_parts = True
+
+    def reply(self, text, image=None, on_sentence=None):
+        on_sentence("joy", {"eyes": "star"}, "うん！")
+        on_sentence("joy", {"eyes": "star"}, " いいよ。")
+        self.last_face = {"eyes": "star"}
+        return "joy", "うん！ いいよ。"
+
+
+def test_conversation_speaks_while_thinking(monkeypatch):
+    monkeypatch.setattr(cv.time, "sleep", lambda s: None)
+    voice, ears = ClipVoice(), FakeEars()
+    conv = cv.Conversation(StreamBrain(), voice, ears)
+    assert conv.handle("あそぼう") == ("joy", "うん！ いいよ。")
+    assert voice.said == ["うん！", "いいよ。"]
+    assert ears.mutes == [True, False]            # 文と文のあいだもマイクは閉じたまま
+    events = conv.poll()
+    names = [e for e, _ in events]
+    assert names[:3] == ["ack", "heard", "think"]
+    assert "compose" in names and ("sign", "yes") in events
+    assert [v for e, v in events if e == "caption"] == ["うん！", "うん！ いいよ。"]
+
+
+def test_capture_with_external_recorder():
+    """録音を別プログラム（arecord など）にまかせても、音が on_audio に届く。"""
+    import sys
+    import time as _t
+    ears = cv.Ears(None, recognizer=object())
+    ears.rate = 16000
+    got = []
+    ears.on_audio = lambda data: got.append(len(data))
+    ears.capture_cmd = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(bytes(32000))"]
+    with ears._capture():
+        for _ in range(50):
+            if sum(got) >= 32000:
+                break
+            _t.sleep(0.05)
+    assert sum(got) == 32000 and max(got) == 3200
+
+
+def test_sentence_stream_face_parts_after_sentences():
+    st = cv.SentenceStream()
+    got = []
+    for ch in ["[joy] ", "やあ！", " あそぼう。", " {目:happy", " 口:smile}"]:
+        got += st.feed(ch)
+    assert [g.strip() for g in got] == ["やあ！", "あそぼう。"]
+    assert st.done and st.spec == {"eyes": "happy", "mouth": "smile"} and st.spec_late
+    assert st.finished
+
+
+def test_ollama_late_face_parts_reach_conversation(monkeypatch):
+    monkeypatch.setattr(cv.time, "sleep", lambda s: None)
+    srv = FakeOllama(reply="[joy] うん！ いいよ。 {目:star 口:laugh}")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        voice, ears = ClipVoice(), FakeEars()
+        conv = cv.Conversation(brain, voice, ears)
+        assert conv.handle("あそぼう") == ("joy", "うん！ いいよ。")
+        assert voice.said == ["うん！", "いいよ。"]
+        assert "compose" in [e for e, _ in conv.poll()]
+        assert brain.history[-1]["content"].startswith("[joy] うん！ いいよ。 {")
+    finally:
+        srv.close()
+
+
+def test_name_as_a_thing_is_not_a_call():
+    w = cv.wake_variants("イモ")
+    for heard in ["イモ、おはよう", "イモオハイオ", "楽しかったイモ", "イモ!", "イモは なにが すき？",
+                  "ねえ芋", "イモー！", "イモ何時?"]:
+        assert cv.is_called(heard, w), heard
+    for heard in ["イモが増えてきまして、NFTが盛り上がっていた時に", "イモの作品次第", "イモが集めたやつかな",
+                  "イモートが寝てる", "イモの見つけた", "いもうとが ねてる"]:
+        assert not cv.is_called(heard, w), heard
+    assert cv.is_called("イモの絵、かいて。イモ、きいてる？", w)   # 2回目は呼びかけ
+
+
+def test_overheard_name_as_a_thing_is_ignored():
+    c = cv.Conversation(FixedBrain(), wake_words=("イモ",), is_attended=lambda: False)
+    assert not c.should_reply("イモが増えてきまして")
+    assert c.should_reply("イモ、おはよう")
+
+
+def test_weak_unclear_sound_does_not_ask_again():
+    c = cv.Conversation(FixedBrain(), wake_words=("イモ",), is_attended=lambda: True)
+    c._thinking = True
+    c._on_unclear("", weak=True)
+    assert "caption" not in [e for e, _ in c.poll()]
+    c._thinking = True
+    c._on_unclear("", weak=False)
+    assert ("caption", "ん？ もういっかい いって？") in c.poll()
+
+
+def test_waits_longer_after_asking_a_question(monkeypatch):
+    c = cv.Conversation(FixedBrain(), wake_words=("イモ",), is_attended=lambda: False)
+    c.last_reply, c.asked = cv.time.monotonic() - 20, True
+    assert c.should_reply("あかいの")
+    c.asked = False
+    assert not c.should_reply("あかいの")
+
+
+def test_wants_look_needs_this_with_a_question():
+    assert cv.wants_look("これ なに？") and cv.wants_look("それ だれ") and cv.wants_look("これみて")
+    assert not cv.wants_look("イモは足元からどうしてそれが分かったの")
