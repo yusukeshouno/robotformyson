@@ -466,7 +466,7 @@ def test_sentence_stream_gives_sentences_one_by_one():
     st, got = _stream_all("[excited] {目:star 口:laugh} すごい！ きょうりゅう だいすき！ もっと おしえて。 おわり。")
     assert st.emotion == "excited" and st.spec == {"eyes": "star", "mouth": "laugh"}
     assert [g.strip() for g in got] == ["すごい！", "きょうりゅう だいすき！", "もっと おしえて。"]   # 3文まで
-    assert st.done and st.text == "すごい！ きょうりゅう だいすき！"
+    assert st.done and st.text == "すごい！ きょうりゅう だいすき！ もっと おしえて。"
 
 
 def test_sentence_stream_waits_for_face_parts_and_next_char():
@@ -501,7 +501,7 @@ def test_ollama_streams_sentences():
         got = []
         emotion, answer = brain.reply("ねえ", on_sentence=lambda e, spec, t: got.append((e, t.strip())))
         assert got == [("joy", "やあ！"), ("joy", "あそぼう。"), ("joy", "もう一回。")]
-        assert (emotion, answer) == ("joy", "やあ！ あそぼう。") and brain.streamed
+        assert (emotion, answer) == ("joy", "やあ！ あそぼう。 もう一回。") and brain.streamed
         assert brain.last_face == {"eyes": "happy", "mouth": "smile"}
         body = srv.requests[-1][1]
         assert body["stream"] is True and body["keep_alive"] == cv.KEEP_ALIVE
@@ -575,7 +575,7 @@ def test_sentence_stream_face_parts_after_sentences():
     got = []
     for ch in ["[joy] ", "やあ！", " あそぼう。", " いこう。", " {目:happy", " 口:smile}"]:
         got += st.feed(ch)
-    assert [g.strip() for g in got] == ["やあ！", "あそぼう。"]
+    assert [g.strip() for g in got] == ["やあ！", "あそぼう。", "いこう。"]
     assert st.done and st.spec == {"eyes": "happy", "mouth": "smile"} and st.spec_late
     assert st.finished
 
