@@ -45,6 +45,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=cv.OLLAMA_MODEL)
     ap.add_argument("--url", default=cv.OLLAMA_URL)
+    ap.add_argument("--temperature", type=float, default=None)
     ap.add_argument("--plain", action="store_true", help="同じ言い方をさける伝言を付けない")
     args = ap.parse_args()
     brain = cv.OllamaBrain(args.model, args.url, "イモ")
@@ -63,6 +64,8 @@ def main():
     faces = 0
     brain.reply("こんにちは")      # 読みこみの時間を数えない
     brain.history.clear()
+    if args.temperature:
+        brain.temperature = args.temperature
     answers, firsts, totals = [], [], []
     for q in TALK:
         t0, first = time.monotonic(), []

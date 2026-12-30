@@ -35,6 +35,7 @@ from .audio import (AudioSettings, MicGate, add_audio_args, output_channels, res
                     to_channels)
 from .faces import is_no, is_yes
 from .memory import wants_forget
+from .kana import KANJI, hiragana
 from .variety import Picker, Variety
 
 DEFAULT_MODEL = "claude-opus-5-5"            # Claude を使うとき
@@ -50,6 +51,7 @@ REPLY_EMOTIONS = ("neutral", "joy", "sad", "angry", "surprise", "love",
 SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にいる小さなロボットです。小さな子どもとおしゃべりします。
 
 - 返事はふだん1〜2文（50文字くらいまで）。わけを聞かれたときや、お話をたのまれたときは3文まで。声に出して読み上げるので、記号・絵文字・箇条書き・英字は使わないでください。
+- 文字は、ふつうの漢字まじりで書いてください（ひらがなだけにしたり、言葉のあいだを空白で区切ったりしないでください）。
 - やさしく明るい話し言葉で。むずかしい言葉は、子どもにわかる言葉に言いかえてください。
 - 返事の先頭に、今の気持ちを [neutral] [joy] [sad] [angry] [surprise] [love] [laugh] [shy] [excited] [confused] のどれか1つで付けてください。laugh はおもしろいとき、shy はほめられて照れるとき、excited はわくわくするとき、confused はよくわからないときです。angry はふざけて怒ってみせるときだけ使います。
 - 画像が付いているときは、あなたの目（カメラ）に今うつっているものです。子どもが見えるものについて聞いていないときは、画像のことは話さないでください。
@@ -337,6 +339,16 @@ class BrainError(Exception):
         self.offline = offline  # つながらなかった（簡単会話モードに切り替える合図）
 
 
+def gemma_prompt(messages):
+    """会話 → Gemma 4 に そのまま渡す文（返事の先頭の「[」まで書いておく）。"""
+    out = "<bos>"
+    for m in messages:
+        role = {"assistant": "model"}.get(m["role"], m["role"])
+        text = re.sub(r"<\|?|\|?>", "", m["content"])      # 区切りの記号に見えるものは入れない
+        out += f"<|turn>{role}\n{text}<turn|>\n"
+    return out + "<|turn>model\n<|channel>thought\n<channel|>["
+
+
 class _BrainBase:
     vision = True  # 画像を見られるか
     EMPTY = ("うーん、ことばが でてこなかった。", "あれれ、あたまが まっしろに なっちゃった。",
@@ -543,8 +555,9 @@ class OllamaBrain(_BrainBase):
             print(f"[会話] 返事が空でした（履歴 {keep // 2}往復）")
         return result
 
+    temperature = 0.7
     EMPTY_PARTS = 25      # 文字のない出力がこれだけ続いたら、待たずに考えなおす
-    QUIET = 8.0           # モデルが読みこみずみなのに、この秒数なにも来なければ考えなおす
+    QUIET = 5.0           # モデルが読みこみずみなのに、この秒数なにも来なければ考えなおす
 
     def _attempt(self, note, image_jpeg, history, on_sentence):
         """1回考える。(感情, SentenceStream か 文字)。空なら 2つ目が ""。"""
@@ -557,14 +570,23 @@ class OllamaBrain(_BrainBase):
             # 少しずつ受けとり、1文できたらすぐ話す（全部できるのを待たない）
             "stream": True,
             "keep_alive": KEEP_ALIVE,
-            # temperature などは Gemma 4 のすすめる値（低いと同じ言い方ばかりになる）
-            "options": {"num_predict": 300, "temperature": 1.0, "top_p": 0.95, "top_k": 64,
+            # top_p・top_k は Gemma 4 のすすめる値。1.0 にしても言い方の種類は増えず、文がくずれやすかった
+            "options": {"num_predict": 300, "temperature": self.temperature, "top_p": 0.95, "top_k": 64,
                         "num_ctx": NUM_CTX},
         }
         if self._caps and "thinking" in self._caps:
             body["think"] = False  # 子どもとの会話では考えこまず、すぐ答える
+        path = "/api/chat"
         stream = SentenceStream(face_parts=self.face_parts)
-        req = urllib.request.Request(self.url + "/api/chat", data=json.dumps(body).encode(),
+        if self.model.startswith("gemma4") and not image_jpeg:
+            # gemma4 は、ふつうに頼むと「空の考え」の記号だけを書きつづけ、文字のない返事になることがある
+            # （2026-12-30 の実測で 30回中15回）。返事の最初の「[」まで書いて渡すと 30回中0回になった
+            path = "/api/generate"
+            body["prompt"] = gemma_prompt(body.pop("messages"))
+            body["raw"] = True
+            body.pop("think", None)
+            stream.raw = "["
+        req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
 
         sent_face = [False]
@@ -595,7 +617,7 @@ class OllamaBrain(_BrainBase):
                         raise BrainError("sad", "ごめんね、うまく かんがえられなかった。")
                     if t_first is None:
                         t_first = time.monotonic() - t0
-                    chunk = part.get("message", {}).get("content", "")
+                    chunk = part.get("response") or part.get("message", {}).get("content", "")
                     empty = 0 if chunk.strip() else empty + 1
                     if empty >= self.EMPTY_PARTS and not stream.sentences:
                         return stream.emotion, ""
@@ -626,6 +648,8 @@ class OllamaBrain(_BrainBase):
             return SAFE_REPLY
         if stream.unsafe:
             print(f"[会話] 安全のため、とちゅうで止めました: {stream.raw}")
+        if not stream.sentences and stream.raw in ("", "["):
+            return stream.emotion, ""
         if not stream.sentences:
             # 決まった形で文が取り出せなかった: 生の出力をログに残し、ふつうの読み方で取り出してみる
             print(f"[会話] 返事の形が読めませんでした: {stream.raw[:300]!r}")
@@ -1540,13 +1564,24 @@ class Conversation:
             if sentence is None:   # 顔の部品だけ（話しはじめたあとに届いた）
                 clips.put((emotion, spec, None, None))
                 return
+            # 字幕のひらがなは、声を作っているあいだに調べる
+            shown = [sentence.strip()]
+            reader = None
+            if KANJI.search(sentence):
+                jtalk = getattr(self.voice, "fallback", None) or self.voice
+                if getattr(jtalk, "dic", None):
+                    reader = threading.Thread(target=lambda: shown.append(
+                        hiragana(sentence.strip(), jtalk)), daemon=True)
+                    reader.start()
             audio = None
             if self.voice:
                 try:
                     audio = self.voice.synth(sentence.strip())
                 except Exception as e:
                     print(f"[会話] 声にできませんでした（{e}）")
-            clips.put((emotion, spec, sentence.strip(), audio))
+            if reader:
+                reader.join(1.0)
+            clips.put((emotion, spec, shown[-1], audio))
 
         def work():
             try:

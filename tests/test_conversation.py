@@ -664,3 +664,18 @@ def test_filler_is_varied_and_never_kept_in_history():
         assert brain.history == []
     finally:
         srv.close()
+
+
+def test_gemma4_text_goes_raw_and_images_go_to_chat():
+    srv = FakeOllama(reply="joy] 歯が大きいからだよ。")
+    try:
+        brain = cv.make_brain("ollama", "gemma4:12b", ollama_url=srv.url)
+        assert brain.reply("なんで強いの？") == ("joy", "歯が大きいからだよ。")
+        path, body = srv.requests[-1]
+        assert path == "/api/generate" and body["raw"] and body["prompt"].endswith("<channel|>[")
+        assert "messages" not in body
+        srv.reply = "[joy] りんごだね。"
+        assert brain.reply("これなに？", b"jpeg") == ("joy", "りんごだね。")
+        assert srv.requests[-1][0] == "/api/chat" and srv.requests[-1][1]["messages"][-1]["images"]
+    finally:
+        srv.close()
