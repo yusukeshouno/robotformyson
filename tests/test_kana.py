@@ -29,3 +29,9 @@ def test_gemma_prompt():
                          {"role": "assistant", "content": "[joy] い"}, {"role": "user", "content": "う"}])
     assert p == ("<bos><|turn>system\n指示<turn|>\n<|turn>user\nあturn<turn|>\n<|turn>model\n[joy] い<turn|>\n"
                  "<|turn>user\nう<turn|>\n<|turn>model\n<|channel>thought\n<channel|>[")
+
+
+def test_fix_reading():
+    from robot.kana import fix_reading
+    assert fix_reading("お家で何の絵を描こうか") == "おうちでなんの絵をかこうか"
+    assert fix_reading("角が三本、四角い角度") == "つのが三本、四角い角度"

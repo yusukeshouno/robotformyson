@@ -14,6 +14,22 @@ _ATTACH = ("助詞", "助動詞", "記号")       # 前の言葉にくっつけ�
 _ATTACH_SUB = ("接尾", "非自立")
 
 
+# VOICEVOX と辞書が読みまちがえた言葉（2026-12-30 に確認）
+_READINGS = (
+    (re.compile(r"(?<![一-龥])角(?![一-龥])"), "つの"),   # トリケラトプスの角。「四角」「角度」はそのまま
+    (re.compile(r"お家"), "おうち"),
+    (re.compile(r"何の"), "なんの"),
+    (re.compile(r"(?<![一-龥])描(?=[かきくけこい])"), "か"),
+)
+
+
+def fix_reading(text):
+    """読みまちがえやすい漢字を、ひらがなにしておく（声と字幕の両方に使う）。"""
+    for pat, kana in _READINGS:
+        text = pat.sub(kana, text)
+    return text
+
+
 def to_hira(kata):
     return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in kata)
 

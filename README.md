@@ -127,6 +127,9 @@ Mac mini 側（最初の1回だけ）:
 
 1. https://ollama.com から Ollama をインストールして起動する。
 2. ターミナルでモデルを入れる: `ollama pull gemma4:12b`（約8GB・画像も見られる）
+   - Apple シリコンでメモリが 32GB あるなら `ollama pull gemma4:26b-mlx`（約18GB）がおすすめです。Pi で `ROBOT_OLLAMA_MODEL=gemma4:26b-mlx` を付けて起動します。
+     2026-12-30 に Mac mini（M6・32GB）で同じ24の質問をくらべると、答えの正しさは 26b がよく、1文目までも 0.8秒（12b は約2秒）でした。ただしメモリはぎりぎりなので、ほかの重いアプリは閉じてください。
+   - くらべるときは `python3 tools/brain_eval.py --model モデル名`。
 3. 同じ Wi-Fi の Pi から使えるようにする:
    `launchctl setenv OLLAMA_HOST "0.0.0.0:11434"` を実行し、Ollama を再起動する。
    ファイアウォールの確認が出たら「許可」を選ぶ。Mac を再起動したときは、もう一度この設定が必要です。

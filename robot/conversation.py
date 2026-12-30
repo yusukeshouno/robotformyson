@@ -35,12 +35,13 @@ from .audio import (AudioSettings, MicGate, add_audio_args, output_channels, res
                     to_channels)
 from .faces import is_no, is_yes
 from .memory import wants_forget
-from .kana import KANJI, hiragana
+from .kana import KANJI, fix_reading, hiragana
 from .variety import Picker, Variety
 
 DEFAULT_MODEL = "claude-opus-5-5"            # Claude を使うとき
 OLLAMA_URL = "http://localhost:11434"
-OLLAMA_MODEL = "gemma4:12b"                   # Mac mini など（画像も見られる）
+# Mac mini など（画像も見られる）。メモリ32GBの Apple シリコンなら gemma4:26b-mlx のほうが かしこくて速い
+OLLAMA_MODEL = os.environ.get("ROBOT_OLLAMA_MODEL", "gemma4:12b")
 NUM_CTX = 8192   # 一度に見わたせる長さ。どの頼みごとでも同じ値にする（変わるとモデルを読みこみなおす）
 # モデルをメモリに置いておく時間。外れると次の返事で読みこみに4秒ほどかかる（Mac mini はメモリ32GB、gemma4:12b は約8GB）
 KEEP_ALIVE = os.environ.get("ROBOT_OLLAMA_KEEP_ALIVE", "24h")
@@ -50,6 +51,7 @@ REPLY_EMOTIONS = ("neutral", "joy", "sad", "angry", "surprise", "love",
 
 SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にいる小さなロボットです。小さな子どもとおしゃべりします。
 
+- 自分のことは「ぼく」と言ってください。
 - 返事はふだん1〜2文（50文字くらいまで）。わけを聞かれたときや、お話をたのまれたときは3文まで。声に出して読み上げるので、記号・絵文字・箇条書き・英字は使わないでください。
 - 文字は、ふつうの漢字まじりで書いてください（ひらがなだけにしたり、言葉のあいだを空白で区切ったりしないでください）。
 - やさしく明るい話し言葉で。むずかしい言葉は、子どもにわかる言葉に言いかえてください。
@@ -794,7 +796,7 @@ class Voice:
         return np.clip(rms / (np.percentile(rms, 95) + 1e-6), 0, 1)
 
     def speak(self, text):
-        self.play_audio(*self.synth(text))
+        self.play_audio(*self.synth(fix_reading(text)))
 
     def play_audio(self, data, rate):
         """synth() で作った音を再生し、終わるまで待つ。"""
@@ -932,25 +934,55 @@ class WhisperClient:
     """
 
     RETRY = 30.0
+    WARM_EVERY = 60.0   # しばらく使わないと Mac がモデルをメモリの外へ出し、次の1回に9秒かかることがある
 
-    def __init__(self, url, timeout=10.0, clock=time.monotonic):
+    def __init__(self, url, timeout=12.0, clock=time.monotonic):
         self.url = url.rstrip("/")
         self.timeout = timeout
         self.clock = clock
         self.down_until = 0.0
+        self.last_used = clock()
 
-    def __call__(self, pcm_bytes, rate):
-        if not pcm_bytes or self.clock() < self.down_until:
-            return None
-        import io
+    def keep_warm(self):
+        """使っていないあいだも、ときどき短い音を送って Whisper をメモリに置いておく。"""
+        def run():
+            while True:
+                time.sleep(5)
+                if self.clock() - self.last_used >= self.WARM_EVERY:
+                    self.warm()
+        threading.Thread(target=run, daemon=True).start()
+        return self
+
+    def warm(self, rate=16000):
+        """短い「ピー」という音を書き起こしてもらう（結果は使わない）。"""
+        self.last_used = self.clock()
+        tone = (np.sin(np.arange(rate) * 2 * np.pi * 220 / rate) * 6000).astype(np.int16)
+        try:
+            with urllib.request.urlopen(self._request(tone.tobytes(), rate), timeout=30) as r:
+                r.read()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _wav(pcm_bytes, rate):
         out = io.BytesIO()
         with wave.open(out, "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(rate)
             w.writeframes(pcm_bytes)
-        req = urllib.request.Request(self.url + "/transcribe", data=out.getvalue(),
-                                     headers={"Content-Type": "audio/wav"})
+        return out.getvalue()
+
+    def _request(self, pcm_bytes, rate):
+        return urllib.request.Request(self.url + "/transcribe", data=self._wav(pcm_bytes, rate),
+                                      headers={"Content-Type": "audio/wav"})
+
+    def __call__(self, pcm_bytes, rate):
+        if not pcm_bytes or self.clock() < self.down_until:
+            return None
+        self.last_used = self.clock()
+        req = self._request(pcm_bytes, rate)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 text = json.loads(r.read().decode("utf-8")).get("text", "")
@@ -1571,12 +1603,12 @@ class Conversation:
                 jtalk = getattr(self.voice, "fallback", None) or self.voice
                 if getattr(jtalk, "dic", None):
                     reader = threading.Thread(target=lambda: shown.append(
-                        hiragana(sentence.strip(), jtalk)), daemon=True)
+                        hiragana(fix_reading(sentence.strip()), jtalk)), daemon=True)
                     reader.start()
             audio = None
             if self.voice:
                 try:
-                    audio = self.voice.synth(sentence.strip())
+                    audio = self.voice.synth(fix_reading(sentence.strip()))
                 except Exception as e:
                     print(f"[会話] 声にできませんでした（{e}）")
             if reader:
