@@ -35,10 +35,12 @@ from .audio import (AudioSettings, MicGate, add_audio_args, output_channels, res
                     to_channels)
 from .faces import is_no, is_yes
 from .memory import wants_forget
+from .variety import Picker, Variety
 
 DEFAULT_MODEL = "claude-opus-5-5"            # Claude を使うとき
 OLLAMA_URL = "http://localhost:11434"
 OLLAMA_MODEL = "gemma4:12b"                   # Mac mini など（画像も見られる）
+NUM_CTX = 8192   # 一度に見わたせる長さ。どの頼みごとでも同じ値にする（変わるとモデルを読みこみなおす）
 # モデルをメモリに置いておく時間。外れると次の返事で読みこみに4秒ほどかかる（Mac mini はメモリ32GB、gemma4:12b は約8GB）
 KEEP_ALIVE = os.environ.get("ROBOT_OLLAMA_KEEP_ALIVE", "24h")
 DEFAULT_VOSK = os.path.join(os.path.dirname(__file__), "..", "models", "vosk-model-small-ja-0.22")
@@ -47,14 +49,16 @@ REPLY_EMOTIONS = ("neutral", "joy", "sad", "angry", "surprise", "love",
 
 SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にいる小さなロボットです。小さな子どもとおしゃべりします。
 
-- 返事は短く、1〜2文（40文字くらいまで）。声に出して読み上げるので、記号・絵文字・箇条書き・英字は使わないでください。
+- 返事はふだん1〜2文（50文字くらいまで）。わけを聞かれたときや、お話をたのまれたときは3文まで。声に出して読み上げるので、記号・絵文字・箇条書き・英字は使わないでください。
 - やさしく明るい話し言葉で。むずかしい言葉は、子どもにわかる言葉に言いかえてください。
 - 返事の先頭に、今の気持ちを [neutral] [joy] [sad] [angry] [surprise] [love] [laugh] [shy] [excited] [confused] のどれか1つで付けてください。laugh はおもしろいとき、shy はほめられて照れるとき、excited はわくわくするとき、confused はよくわからないときです。angry はふざけて怒ってみせるときだけ使います。
 - 画像が付いているときは、あなたの目（カメラ）に今うつっているものです。子どもが見えるものについて聞いていないときは、画像のことは話さないでください。
 - 火・刃物・薬・高いところ・知らない人について行くなど、危ないことは「おうちの人に聞いてね」と伝えてください。こわい話や大人向けの話はしません。
 - 住所や学校の名前などの個人情報は聞かないでください。言われても、くり返したり覚えたりしないでください。
 - 子どもの言葉は音声認識で文字にしているので、ところどころ聞きまちがいがあります。だいたい分かれば、言いたいことを推しはかって、そのまま会話を続けてください。まったく意味が分からないときだけ「もういっかい言って？」と聞き返してください。
-- 前の話の続きのときは、前の話をふまえて答えてください。
+- 前の話の続きのときは、前の話をふまえて答えてください。「それ」「さっきの」が何のことか、前の話から考えてください。
+- 聞かれたことには、まず答えそのものを言ってください。相手の言葉をくり返すだけの返事や、「そうなんだ」「いっしょにあそぼう」だけの中身のない返事はしないでください。
+- 毎回ちがう書き出し・ちがう終わり方で話してください。前の自分の返事と同じ形や、同じ決まり文句はくり返さないでください。
 - 「はい」か「いいえ」で答えられる質問には、返事の最初に「うん」か「ううん」をはっきり言ってください。
 - 食べ物・あそび・どうぶつ・すきなものなど、ふだんの質問には、自分の考えで楽しく答えてください。「おうちの人に聞いてね」は危ないことのときだけにしてください。
 - 本当にわからないことは、わからないと言ってください。"""
@@ -68,8 +72,8 @@ _TAG_RE = re.compile(r"[\[［【]\s*([A-Za-z]+)\s*[\]］】]")
 _THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.S)
 _SPEC_RE_ANY = re.compile(r"[{｛][^{}｛｝]*[}｝]")
 _SENTENCE_RE = re.compile(r"[^。！？!?]*[。！？!?]+|[^。！？!?]+$")
-MAX_SENTENCES = 2   # 声に出すのは最初の2文まで（長い返事は子どもが飽きてしまう）
-MAX_CHARS = 80
+MAX_SENTENCES = 3   # 声に出すのは最初の3文まで（長い返事は子どもが飽きてしまう）
+MAX_CHARS = 100
 
 # ローカルの小さなモデル向けの、最後の安全網（返事にこれが入っていたら言いかえる）
 NG_WORDS = ("死ね", "殺す", "ころす", "自殺", "しね", "セックス", "エロ", "麻薬", "爆弾")
@@ -317,6 +321,13 @@ def wants_look(text):
 
 
 # ---------------------------------------------------------------- 考える
+def now_text(now=None):
+    """「12月30日 水曜日 午後10時ごろ」。何時・何曜日・季節の話に答えられるように。"""
+    t = now or time.localtime()
+    half = "午前" if t.tm_hour < 12 else "午後"
+    return f"{t.tm_mon}月{t.tm_mday}日 {'月火水木金土日'[t.tm_wday]}曜日 {half}{t.tm_hour % 12}時ごろ"
+
+
 class BrainError(Exception):
     """考えられなかったとき。ロボットが代わりに言う (感情, 返事) を持つ。"""
 
@@ -328,12 +339,15 @@ class BrainError(Exception):
 
 class _BrainBase:
     vision = True  # 画像を見られるか
+    STALE = 1800.0  # この秒数だまっていたら、前の会話の細かいところは忘れる
 
     def __init__(self, name, max_turns):
         self.system = SYSTEM_PROMPT.format(name=name)
         self.extra_system = None  # () -> 指示に足す文（成長のレベルや相手の名前など）
         self.max_turns = max_turns
         self.history = []
+        self.last_turn = None     # 最後に話した時刻（time.monotonic）
+        self.variety = None       # variety.Variety（同じ言い方をくり返さないための伝言）/ None
         self.fallback = None  # つながらないときに代わりに答える頭脳（SimpleBrain）
         self.face_parts = True  # 返事のたびに、顔の部品の組み合わせも考えてもらう
         self.last_face = None   # 直前の返事で AI が選んだ顔の部品（expression.parse の辞書）
@@ -348,6 +362,9 @@ class _BrainBase:
             if wants_look(text):
                 text += "（いまは カメラが つかえないので、見えていません）"
             image_jpeg = None
+        if self.last_turn is not None and time.monotonic() - self.last_turn > self.STALE:
+            self.history = self.history[-4:]   # 時間がたったら、直前の2往復だけ残して新しい話として始める
+        self.last_turn = time.monotonic()
         self.last_face = None
         self.streamed = False   # on_sentence で返事を全部わたしたか
         try:
@@ -369,6 +386,8 @@ class _BrainBase:
         self.last_face = spec if self.face_parts else None
         if not answer:
             emotion, answer = "surprise", "えっと、もういっかい いって？"
+        if self.variety:
+            self.variety.add(answer)
         # 履歴は文字だけ残す（画像は毎回送り直さない）
         note = "（カメラの画像つき）" if image_jpeg else ""
         self.history += [{"role": "user", "content": text + note},
@@ -376,6 +395,14 @@ class _BrainBase:
                           + (" " + expression.to_text(self.last_face) if self.last_face else "")}]
         self.history = self.history[-2 * self.max_turns:]
         return emotion, answer
+
+    def with_notes(self, text):
+        """今回の発話に、いまの日時と話し方の伝言を付ける（履歴には残さない）。
+
+        指示の本文に入れると毎回変わってしまい、Ollama が読みこみずみの指示を使いまわせなくなる。"""
+        if not self.variety:
+            return text
+        return f"{text}\n\n（いまは{now_text()}）\n{self.variety.hint()}"
 
     def system_prompt(self):
         extra = self.extra_system() if self.extra_system else ""
@@ -405,7 +432,7 @@ class ClaudeBrain(_BrainBase):
             content.append({"type": "image", "source": {
                 "type": "base64", "media_type": "image/jpeg",
                 "data": base64.standard_b64encode(image_jpeg).decode()}})
-        content.append({"type": "text", "text": text})
+        content.append({"type": "text", "text": self.with_notes(text)})
         try:
             resp = self.client.beta.messages.create(
                 model=self.model,
@@ -469,7 +496,7 @@ class OllamaBrain(_BrainBase):
 
     def summarize(self, prompt):
         """記憶のまとめ用。会話の履歴は使わず、1回だけ聞く。家の中の Ollama にだけ送る。"""
-        body = {"model": self.model, "stream": False, "options": {"temperature": 0.2},
+        body = {"model": self.model, "stream": False, "options": {"temperature": 0.2, "num_ctx": NUM_CTX},
                 "keep_alive": KEEP_ALIVE,   # 書かないと 5分 に戻り、モデルがメモリから外れる
                 "messages": [{"role": "user", "content": prompt}]}
         if self._caps and "thinking" in self._caps:
@@ -498,7 +525,7 @@ class OllamaBrain(_BrainBase):
                              offline=True)
         if self._caps is None:
             self._probe()
-        user = {"role": "user", "content": text}
+        user = {"role": "user", "content": self.with_notes(text)}
         if image_jpeg:
             user["images"] = [base64.standard_b64encode(image_jpeg).decode()]
         body = {
@@ -507,8 +534,9 @@ class OllamaBrain(_BrainBase):
             # 少しずつ受けとり、1文できたらすぐ話す（全部できるのを待たない）
             "stream": True,
             "keep_alive": KEEP_ALIVE,
-            # 短い会話なので記憶する長さ(num_ctx)を絞ってメモリを節約する
-            "options": {"num_predict": 300, "temperature": 0.7, "num_ctx": 4096},
+            # temperature などは Gemma 4 のすすめる値（低いと同じ言い方ばかりになる）
+            "options": {"num_predict": 300, "temperature": 1.0, "top_p": 0.95, "top_k": 64,
+                        "num_ctx": NUM_CTX},
         }
         if self._caps and "thinking" in self._caps:
             body["think"] = False  # 子どもとの会話では考えこまず、すぐ答える
@@ -587,7 +615,8 @@ class OllamaBrain(_BrainBase):
         """モデルを Mac のメモリに読みこんでおく（読みこみに4秒ほどかかるので、話しかけられる前に）。"""
         def run():
             try:
-                self._post("/api/generate", {"model": self.model, "keep_alive": KEEP_ALIVE}, 60)
+                self._post("/api/generate", {"model": self.model, "keep_alive": KEEP_ALIVE,
+                                              "options": {"num_ctx": NUM_CTX}}, 60)
             except OSError:
                 pass
         threading.Thread(target=run, daemon=True).start()
@@ -654,6 +683,7 @@ def make_brain(kind="ollama", model=None, name="ピコ", ollama_url=OLLAMA_URL):
     else:
         brain = OllamaBrain(model or OLLAMA_MODEL, ollama_url, name)
     brain.fallback = SimpleBrain(name)
+    brain.variety = Variety()
     return brain
 
 
@@ -1280,6 +1310,9 @@ class Conversation:
     """聞いて・考えて・話す。顔への指示は events に積み、表示側が毎フレーム取り出す。"""
 
     FOLLOW_UP = 15.0  # 返事のあとこの秒数は、顔が見えなくても続けて聞く
+    CALLED = ("なあに？", "はーい！", "よんだ？", "いるよー！", "どうしたの？", "はいはーい！", "なになに？")
+    AGAIN = ("ん？ よんだ？ もういっかい いって？", "あれ、いま なんて いったの？",
+             "ごめん、ききとれなかった。もういっかい！", "はーい！ もうすこし おおきな こえで いって？")
     FOLLOW_UP_QUESTION = 30.0  # イモが質問で終わったときは長めに（子どもは考えてから答える）
 
     def __init__(self, brain, voice=None, ears=None, get_image=None, is_attended=None,
@@ -1297,6 +1330,7 @@ class Conversation:
             self.enroll = EnrollDialog(faces, show=lambda t: self.events.put(("caption", t)))
         self.artist = None                # drawing.Artist（お絵かき）/ None
         self.is_sleeping = None           # () -> 眠っているか。眠っているあいだは名前を呼ばれたときだけ返事
+        self._pick = Picker()             # 決まった受け答えを、直前と同じにしない
         self.events = queue.Queue()
         self.last_reply = 0.0
         self.asked = False   # 最後の返事が「？」で終わったか
@@ -1347,7 +1381,7 @@ class Conversation:
                 and not (self.enroll and self.enroll.active)):
             # 「イモ…」と呼ばれたのに、そのあとが聞き取れなかった: 呼ばれたことには答えて、もう一度聞く
             self.events.put(("heard", 0))
-            self._answer("confused", "ん？ よんだ？ もういっかい いって？")
+            self._answer("confused", self._pick("again", self.AGAIN))
         elif (self.enroll and self.enroll.active and self.enroll.state == "confirm" and rough
                 and (is_yes(rough) or is_no(rough))):
             self.handle(rough)
@@ -1418,7 +1452,7 @@ class Conversation:
                 and not (self.enroll and self.enroll.active)):
             # 名前を呼ばれただけ: 考えずにすぐ「なあに？」。そのあと少しのあいだは顔が見えなくても聞く
             self.events.put(("heard", 0))
-            self._answer("excited", random.choice(("なあに？", "はーい！", "よんだ？")))
+            self._answer("excited", self._pick("called", self.CALLED))
             return "excited", "なあに？"
         self.events.put(("heard", 0))
         gesture = gesture_for(text)

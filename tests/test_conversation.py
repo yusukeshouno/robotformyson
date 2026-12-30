@@ -39,8 +39,8 @@ def test_is_unsafe_has_no_false_positives():
     assert not cv.is_unsafe("きいろは えいごで イエロー だよ")
 
 
-def test_shorten_keeps_first_two_sentences():
-    assert cv.shorten("いち。に！さん。") == "いち。に！"
+def test_shorten_keeps_first_three_sentences():
+    assert cv.shorten("いち。に！さん。し。") == "いち。に！さん。"
     long = "あ" * 200
     assert len(cv.shorten(long)) <= cv.MAX_CHARS + 1
 
@@ -167,7 +167,7 @@ def test_ollama_long_reply_is_shortened():
     srv = FakeOllama(reply="[joy] いち。に。さん。し。")
     try:
         brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
-        assert brain.reply("ねえ") == ("joy", "いち。に。")
+        assert brain.reply("ねえ") == ("joy", "いち。に。さん。")
     finally:
         srv.close()
 
@@ -463,9 +463,9 @@ def _stream_all(text, step=2, **kw):
 
 
 def test_sentence_stream_gives_sentences_one_by_one():
-    st, got = _stream_all("[excited] {目:star 口:laugh} すごい！ きょうりゅう だいすき！ もっと おしえて。")
+    st, got = _stream_all("[excited] {目:star 口:laugh} すごい！ きょうりゅう だいすき！ もっと おしえて。 おわり。")
     assert st.emotion == "excited" and st.spec == {"eyes": "star", "mouth": "laugh"}
-    assert [g.strip() for g in got] == ["すごい！", "きょうりゅう だいすき！"]   # 2文まで
+    assert [g.strip() for g in got] == ["すごい！", "きょうりゅう だいすき！", "もっと おしえて。"]   # 3文まで
     assert st.done and st.text == "すごい！ きょうりゅう だいすき！"
 
 
@@ -495,12 +495,12 @@ def test_sentence_stream_stops_unsafe():
 
 
 def test_ollama_streams_sentences():
-    srv = FakeOllama(reply="[joy] {目:happy 口:smile} やあ！ あそぼう。 もう一回。")
+    srv = FakeOllama(reply="[joy] {目:happy 口:smile} やあ！ あそぼう。 もう一回。 ばいばい。")
     try:
         brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
         got = []
         emotion, answer = brain.reply("ねえ", on_sentence=lambda e, spec, t: got.append((e, t.strip())))
-        assert got == [("joy", "やあ！"), ("joy", "あそぼう。")]
+        assert got == [("joy", "やあ！"), ("joy", "あそぼう。"), ("joy", "もう一回。")]
         assert (emotion, answer) == ("joy", "やあ！ あそぼう。") and brain.streamed
         assert brain.last_face == {"eyes": "happy", "mouth": "smile"}
         body = srv.requests[-1][1]
@@ -573,7 +573,7 @@ def test_capture_with_external_recorder():
 def test_sentence_stream_face_parts_after_sentences():
     st = cv.SentenceStream()
     got = []
-    for ch in ["[joy] ", "やあ！", " あそぼう。", " {目:happy", " 口:smile}"]:
+    for ch in ["[joy] ", "やあ！", " あそぼう。", " いこう。", " {目:happy", " 口:smile}"]:
         got += st.feed(ch)
     assert [g.strip() for g in got] == ["やあ！", "あそぼう。"]
     assert st.done and st.spec == {"eyes": "happy", "mouth": "smile"} and st.spec_late

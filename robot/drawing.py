@@ -368,7 +368,7 @@ class Artist:
         body = {"model": self.model, "messages": [msg], "stream": False,
                 "think": False, "keep_alive": "30m",
                 "options": {"temperature": temperature, "num_predict": num_predict,
-                            "num_ctx": 4096}}
+                            "num_ctx": 8192}}   # 会話と同じ値（conversation.NUM_CTX）
         if schema is not None:
             body["format"] = schema
         req = urllib.request.Request(self.url + "/api/chat", data=json.dumps(body).encode(),
