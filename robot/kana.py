@@ -51,7 +51,7 @@ def join(trace):
     return re.sub(r"\s+", " ", out).strip()
 
 
-def hiragana(text, jtalk):
+def hiragana(text, jtalk, timeout=3):
     """jtalk: conversation.Voice（bin・dic・voice の場所を持つ）。だめなら元の文を返す。"""
     if not jtalk or not KANJI.search(text):
         return text
@@ -60,7 +60,7 @@ def hiragana(text, jtalk):
             trace = os.path.join(d, "t.txt")
             subprocess.run([jtalk.bin, "-x", jtalk.dic, "-m", jtalk.voice, "-r", "3",
                             "-ot", trace, "-ow", os.devnull],
-                           input=text.encode("utf-8"), check=True, capture_output=True, timeout=3)
+                           input=text.encode("utf-8"), check=True, capture_output=True, timeout=timeout)
             with open(trace, encoding="utf-8") as f:
                 return join(f.read()) or text
     except (OSError, subprocess.SubprocessError, ValueError):

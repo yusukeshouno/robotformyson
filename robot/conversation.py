@@ -1484,6 +1484,10 @@ class Conversation:
             self.events.put(("caption", "ん？ もういっかい いって？"))
 
     def start(self):
+        # 字幕の読みの辞書は、最初の1回だけ Pi で3秒ほどかかる。話しかけられる前に読んでおく
+        jtalk = getattr(self.voice, "fallback", None) or self.voice
+        if getattr(jtalk, "dic", None):
+            threading.Thread(target=hiragana, args=("今日", jtalk, 15), daemon=True).start()
         threading.Thread(target=self._run, daemon=True).start()
         return self
 
