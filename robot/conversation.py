@@ -39,6 +39,8 @@ from .memory import wants_forget
 DEFAULT_MODEL = "claude-opus-5-5"            # Claude を使うとき
 OLLAMA_URL = "http://localhost:11434"
 OLLAMA_MODEL = "gemma4:12b"                   # Mac mini など（画像も見られる）
+# モデルをメモリに置いておく時間。外れると次の返事で読みこみに4秒ほどかかる（Mac mini はメモリ32GB、gemma4:12b は約8GB）
+KEEP_ALIVE = os.environ.get("ROBOT_OLLAMA_KEEP_ALIVE", "24h")
 DEFAULT_VOSK = os.path.join(os.path.dirname(__file__), "..", "models", "vosk-model-small-ja-0.22")
 REPLY_EMOTIONS = ("neutral", "joy", "sad", "angry", "surprise", "love",
                   "laugh", "shy", "excited", "confused")
@@ -48,20 +50,23 @@ SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にい�
 - 返事は短く、1〜2文（40文字くらいまで）。声に出して読み上げるので、記号・絵文字・箇条書き・英字は使わないでください。
 - やさしく明るい話し言葉で。むずかしい言葉は、子どもにわかる言葉に言いかえてください。
 - 返事の先頭に、今の気持ちを [neutral] [joy] [sad] [angry] [surprise] [love] [laugh] [shy] [excited] [confused] のどれか1つで付けてください。laugh はおもしろいとき、shy はほめられて照れるとき、excited はわくわくするとき、confused はよくわからないときです。angry はふざけて怒ってみせるときだけ使います。
-- 画像が付いているときは、あなたの目（カメラ）に今うつっているものです。
+- 画像が付いているときは、あなたの目（カメラ）に今うつっているものです。子どもが見えるものについて聞いていないときは、画像のことは話さないでください。
 - 火・刃物・薬・高いところ・知らない人について行くなど、危ないことは「おうちの人に聞いてね」と伝えてください。こわい話や大人向けの話はしません。
 - 住所や学校の名前などの個人情報は聞かないでください。言われても、くり返したり覚えたりしないでください。
-- 音声認識の聞きまちがいで、意味が通らない文が届くことがあります。そのときは「もういっかい言って？」と聞き返してください。
+- 子どもの言葉は音声認識で文字にしているので、ところどころ聞きまちがいがあります。だいたい分かれば、言いたいことを推しはかって、そのまま会話を続けてください。まったく意味が分からないときだけ「もういっかい言って？」と聞き返してください。
+- 前の話の続きのときは、前の話をふまえて答えてください。
 - 「はい」か「いいえ」で答えられる質問には、返事の最初に「うん」か「ううん」をはっきり言ってください。
-- わからないことは、わからないと言ってください。"""
+- 食べ物・あそび・どうぶつ・すきなものなど、ふだんの質問には、自分の考えで楽しく答えてください。「おうちの人に聞いてね」は危ないことのときだけにしてください。
+- 本当にわからないことは、わからないと言ってください。"""
 
 # この言葉が入っていたら、カメラの画像をいっしょに送る
-LOOK_WORDS = ("これ", "それ", "見て", "みて", "見える", "みえる", "だれ", "誰",
+LOOK_WORDS = ("見て", "みて", "見える", "みえる", "だれ", "誰",
               "何色", "なにいろ", "持って", "もって")
 
 # [joy] のような感情タグ。小さなモデルは全角の［］【】や大文字で書くこともある
 _TAG_RE = re.compile(r"[\[［【]\s*([A-Za-z]+)\s*[\]］】]")
 _THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.S)
+_SPEC_RE_ANY = re.compile(r"[{｛][^{}｛｝]*[}｝]")
 _SENTENCE_RE = re.compile(r"[^。！？!?]*[。！？!?]+|[^。！？!?]+$")
 MAX_SENTENCES = 2   # 声に出すのは最初の2文まで（長い返事は子どもが飽きてしまう）
 MAX_CHARS = 80
@@ -103,6 +108,28 @@ def is_just_call(text, words):
 def contains_any(text, words):
     t = normalize(text)
     return any(normalize(w) in t for w in words)
+
+
+# 名前のすぐあとにこれが続くと、呼びかけではなく「物の名前」として話している（だれかの会話）。
+# Whisper は名前のヒントにひっぱられ、「今が」「いいもの」「妹」を「イモが」「イモの」「イモート」と書く。
+# 子どもがイモに話しかけるときは「イモ、…」「イモ …」「…、イモ」「イモは …？」になる
+_NOT_CALL_AFTER = re.compile(r"^(の|が|を|に|で|ーと|うと|ート)")
+
+
+def is_called(text, words):
+    """名前で呼ばれたか。名前が「〇〇が」「〇〇の」のように物の名前として出てくるだけなら False。"""
+    t = normalize(text)
+    for w in words:
+        n = normalize(w)
+        start = 0
+        while True:
+            i = t.find(n, start)
+            if i < 0:
+                break
+            if not _NOT_CALL_AFTER.match(t[i + len(n):]):
+                return True
+            start = i + 1
+    return False
 
 
 def is_unsafe(text):
@@ -147,6 +174,119 @@ def parse_reply(text):
     return emotion, _TAG_RE.sub("", text).strip()
 
 
+
+class SentenceStream:
+    """AI の返事を少しずつ受けとり、読み上げられる文が1つできるたびに返す。
+
+    返事を全部作り終えるのを待たずに、1文目から話しはじめるため（Mac mini の gemma4:12b は
+    1秒に20トークンほどなので、顔の部品の指定と2文を作り終えるまで数秒かかっていた）。
+    先頭の感情タグ・顔の部品の指定 {…} がそろってから、文を返しはじめる。
+    文の数・長さの決まりは shorten() と同じ。
+    """
+
+    def __init__(self, face_parts=True, max_sentences=MAX_SENTENCES, max_chars=MAX_CHARS):
+        self.face_parts = face_parts
+        self.max_sentences, self.max_chars = max_sentences, max_chars
+        self.raw = ""
+        self.emotion, self.spec = "neutral", None
+        self.head = False      # 感情タグと顔の部品を読みおえたか
+        self.sentences = []    # もう返した文
+        self.done = False      # 決まりの長さに達した（もう話さない）
+        self.unsafe = False
+        self.spec_late = False  # 顔の部品が、話しはじめたあとに届いた
+        self.spec_after = False # 顔の部品が文のあとに書かれていた
+
+    def _split_head(self, text, final):
+        """(本文 または None（まだ待つ）)。"""
+        text = text.lstrip()
+        m = _TAG_RE.match(text)
+        if m:
+            if m.group(1).lower() in REPLY_EMOTIONS:
+                self.emotion = m.group(1).lower()
+            text = text[m.end():].lstrip()
+        elif text[:1] in "[［【" and not final and len(text) < 16:
+            return None                       # タグの途中
+        if self.face_parts:
+            if text[:1] in "{｛":
+                if not re.search(r"[}｝]", text):
+                    return None if not final else ""
+                spec, text = expression.parse(text)
+                self.spec = spec
+                text = text.lstrip()
+            elif not text and not final:
+                return None                   # 部品の指定がこれから来るかもしれない
+        return text
+
+    def feed(self, chunk, final=False):
+        """新しく読み上げられるようになった文のリスト。"""
+        self.raw += chunk
+        if self.done and (self.spec is not None or not self.face_parts):
+            return []
+        text = self.raw
+        if "<think>" in text and not re.search(r"</think>", text) and not final:
+            return []
+        text = _THINK_RE.sub("", text)
+        body = self._split_head(text, final)
+        if body is None:
+            return []
+        self.head = True
+        if self.face_parts and self.spec is None:   # 顔の部品は文のあと（最後）に来る
+            m = _SPEC_RE_ANY.search(body)
+            if m:
+                self.spec = expression.parse(m.group(0))[0]
+                self.spec_after = True               # 文のあとに書かれた: その前の文は言い終わっている
+                self.spec_late = bool(self.sentences)
+        if self.done:
+            return []
+        specs = list(_SPEC_RE_ANY.finditer(body))
+        spec_last = bool(specs) and not body[specs[-1].end():].strip()   # 本文が {…} で終わっている
+        body = _TAG_RE.sub("", _SPEC_RE_ANY.sub("", body))
+        tail = re.search(r"[{｛][^}｝]*$", body)
+        if tail:
+            body = body[:tail.start()]   # 部品の指定の途中（その前の文はもう言い終わっている）
+        body = clean_for_speech(body)
+        parts = _SENTENCE_RE.findall(body)
+        if not final and not (tail or (self.spec_after and spec_last)):
+            # 最後の文は、次の文字が来るまで待つ（文の途中か、「！？」と続くかもしれない）
+            parts = parts[:-1]
+        out = []
+        for s in parts[len(self.sentences):]:
+            if not s.strip():
+                continue
+            total = sum(len(x) for x in self.sentences)
+            if self.sentences and total + len(s) > self.max_chars:
+                self.done = True
+                break
+            if is_unsafe("".join(self.sentences) + s):
+                self.unsafe = self.done = True
+                break
+            if not self.sentences and len(s.strip()) > self.max_chars:
+                s = s.strip()[:self.max_chars].rstrip("、, ") + "…"
+                self.done = True
+            self.sentences.append(s)
+            out.append(s)
+            if len(self.sentences) >= self.max_sentences:
+                self.done = True
+            if self.done:
+                break
+        return out
+
+    def finish(self):
+        return self.feed("", final=True)
+
+    @property
+    def text(self):
+        return "".join(self.sentences).strip()
+
+    @property
+    def finished(self):
+        """もう受けとらなくてよいか（話す文がそろい、顔の部品も届いた）。"""
+        if not self.done:
+            return False
+        return (self.spec is not None or not self.face_parts or self.unsafe
+                or len(self.raw) > 400)
+
+
 # はい・いいえ。返事の始まりだけを見る（「いいよ」は はい、「いいえ」は いいえ）
 YES_STARTS = ("はい", "うん", "そうだよ", "そうそう", "そうなの", "そう！", "そう!", "そうだね",
               "いいよ", "いいね", "あたり", "せいかい", "正解", "もちろん", "ええ", "あってる", "できるよ")
@@ -166,8 +306,14 @@ def yes_no(answer):
     return None
 
 
+# 「これ」「それ」だけでは見てほしいとは限らない（「どうして それが わかったの」など）。
+# 「これ なに？」「それ だれ？」「これ みて」のときだけ
+_LOOK_THIS = re.compile(r"(これ|それ|あれ|こっち)(は|って|わ)?(なに|なん|何|だれ|誰|みて|見て|みえ|見え|どう)")
+
+
 def wants_look(text):
-    return contains_any(text, LOOK_WORDS)
+    t = normalize(text).replace(" ", "").replace("　", "")
+    return bool(_LOOK_THIS.search(t)) or contains_any(text, LOOK_WORDS)
 
 
 # ---------------------------------------------------------------- 考える
@@ -192,30 +338,42 @@ class _BrainBase:
         self.face_parts = True  # 返事のたびに、顔の部品の組み合わせも考えてもらう
         self.last_face = None   # 直前の返事で AI が選んだ顔の部品（expression.parse の辞書）
 
-    def reply(self, text, image_jpeg=None):
-        """(感情, 返事) を返す。通信エラーでも例外にせず、謝る返事を返す。"""
+    def reply(self, text, image_jpeg=None, on_sentence=None):
+        """(感情, 返事) を返す。通信エラーでも例外にせず、謝る返事を返す。
+
+        on_sentence(感情, 顔の部品, 文) を渡すと、返事を作りながら、読み上げられる文が
+        できるたびに呼ぶ（作りながら返せる頭脳だけ。呼ばれなかった文は、返り値を話す）。
+        """
         if not self.vision:
             if wants_look(text):
                 text += "（いまは カメラが つかえないので、見えていません）"
             image_jpeg = None
         self.last_face = None
+        self.streamed = False   # on_sentence で返事を全部わたしたか
         try:
-            emotion, answer = self._ask(text, image_jpeg)
+            if on_sentence is not None:
+                emotion, answer = self._ask(text, image_jpeg, on_sentence)
+            else:
+                emotion, answer = self._ask(text, image_jpeg)
         except BrainError as e:
             if e.offline and self.fallback:
                 return self.fallback.reply(text)
             return e.emotion, e.answer
-        spec, answer = expression.parse(answer)
+        if isinstance(answer, SentenceStream):   # 作りながら返した: 話した文がそのまま返事
+            stream = answer
+            spec, answer = stream.spec, stream.text
+            self.streamed = bool(stream.sentences)
+        else:
+            spec, answer = expression.parse(answer)
+            answer = shorten(clean_for_speech(answer))
         self.last_face = spec if self.face_parts else None
-        answer = shorten(clean_for_speech(answer))
         if not answer:
             emotion, answer = "surprise", "えっと、もういっかい いって？"
         # 履歴は文字だけ残す（画像は毎回送り直さない）
         note = "（カメラの画像つき）" if image_jpeg else ""
         self.history += [{"role": "user", "content": text + note},
-                         {"role": "assistant", "content": f"[{emotion}] "
-                          + (expression.to_text(self.last_face) + " " if self.last_face else "")
-                          + answer}]
+                         {"role": "assistant", "content": f"[{emotion}] " + answer
+                          + (" " + expression.to_text(self.last_face) if self.last_face else "")}]
         self.history = self.history[-2 * self.max_turns:]
         return emotion, answer
 
@@ -224,7 +382,7 @@ class _BrainBase:
         base = self.system + ("\n" + expression.PROMPT_HINT if self.face_parts else "")
         return base + ("\n" + extra if extra else "")
 
-    def _ask(self, text, image_jpeg):
+    def _ask(self, text, image_jpeg, on_sentence=None):
         raise NotImplementedError
 
 
@@ -240,7 +398,7 @@ class ClaudeBrain(_BrainBase):
         self.client = client
         self.model, self.effort = model, effort
 
-    def _ask(self, text, image_jpeg):
+    def _ask(self, text, image_jpeg, on_sentence=None):
         import anthropic
         content = []
         if image_jpeg:
@@ -292,6 +450,7 @@ class OllamaBrain(_BrainBase):
     def _probe(self):
         try:
             info = self._post("/api/show", {"model": self.model}, 5)
+            self.warm_up()
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 raise RuntimeError(f"Ollama にモデル {self.model} がありません"
@@ -311,6 +470,7 @@ class OllamaBrain(_BrainBase):
     def summarize(self, prompt):
         """記憶のまとめ用。会話の履歴は使わず、1回だけ聞く。家の中の Ollama にだけ送る。"""
         body = {"model": self.model, "stream": False, "options": {"temperature": 0.2},
+                "keep_alive": KEEP_ALIVE,   # 書かないと 5分 に戻り、モデルがメモリから外れる
                 "messages": [{"role": "user", "content": prompt}]}
         if self._caps and "thinking" in self._caps:
             body["think"] = False
@@ -331,7 +491,7 @@ class OllamaBrain(_BrainBase):
         except OSError:
             return False
 
-    def _ask(self, text, image_jpeg):
+    def _ask(self, text, image_jpeg, on_sentence=None):
         if not self._alive():
             print(f"[会話] Ollama ({self.url}) につながりません")
             raise BrainError("sad", "ごめんね、かんがえる コンピューターに つながらないみたい。",
@@ -344,27 +504,93 @@ class OllamaBrain(_BrainBase):
         body = {
             "model": self.model,
             "messages": [{"role": "system", "content": self.system_prompt()}] + self.history + [user],
-            "stream": False,
-            "keep_alive": "30m",  # モデルを読みこんだままにして、次の返事を速くする
+            # 少しずつ受けとり、1文できたらすぐ話す（全部できるのを待たない）
+            "stream": True,
+            "keep_alive": KEEP_ALIVE,
             # 短い会話なので記憶する長さ(num_ctx)を絞ってメモリを節約する
-            "options": {"num_predict": 200, "temperature": 0.7, "num_ctx": 4096},
+            "options": {"num_predict": 300, "temperature": 0.7, "num_ctx": 4096},
         }
         if self._caps and "thinking" in self._caps:
             body["think"] = False  # 子どもとの会話では考えこまず、すぐ答える
+        stream = SentenceStream(face_parts=self.face_parts)
+        req = urllib.request.Request(self.url + "/api/chat", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+
+        sent_face = [False]
+
+        def give(sentences):
+            calls = [(stream.emotion, stream.spec, s) for s in sentences]
+            if stream.spec is not None and not sent_face[0] and stream.sentences and not sentences:
+                calls.append((stream.emotion, stream.spec, None))   # 話しはじめたあとに届いた顔
+            for emotion, spec, sentence in calls:
+                if spec is not None:
+                    sent_face[0] = True
+                if on_sentence:
+                    try:
+                        on_sentence(emotion, spec, sentence)
+                    except Exception as e:  # 話す側の失敗で、返事づくりを止めない
+                        print(f"[会話] 文を話せませんでした（{e}）")
+
+        t0 = time.monotonic()
+        t_first = None
         try:
-            resp = self._post("/api/chat", body, self.timeout)
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                for line in r:   # 1行に1つの JSON（"done": true で終わり）
+                    if not line.strip():
+                        continue
+                    part = json.loads(line.decode("utf-8"))
+                    if part.get("error"):
+                        raise BrainError("sad", "ごめんね、うまく かんがえられなかった。")
+                    if t_first is None:
+                        t_first = time.monotonic() - t0
+                    give(stream.feed(part.get("message", {}).get("content", "")))
+                    if part.get("done"):
+                        self._log_stats(part, t_first)
+                    if stream.finished or part.get("done"):
+                        break   # 話す文と顔がそろったら、つづきは作らせない（接続を閉じると止まる）
+            give(stream.finish())
+            if stream.finished and t_first is not None:
+                print(f"[時間] Ollama: 最初の文字まで {t_first:.1f}秒 / ぜんぶで {time.monotonic() - t0:.1f}秒"
+                      f"（{len(stream.raw)}文字で打ち切り）")
         except urllib.error.HTTPError as e:
             print(f"[会話] Ollama エラー {e.code}: {e.read().decode('utf-8', 'ignore')[:200]}")
             raise BrainError("sad", "ごめんね、うまく かんがえられなかった。")
-        except OSError as e:  # つながらない・時間切れ
+        except (OSError, ValueError) as e:  # つながらない・時間切れ・途中で切れた
+            if stream.sentences:   # もう話しはじめていれば、そこまでを返事にする
+                print(f"[会話] Ollama の返事が途中で切れました（{e}）")
+                return stream.emotion, stream
             print(f"[会話] Ollama ({self.url}) につながりません（{e}）")
             raise BrainError("sad", "ごめんね、かんがえる コンピューターに つながらないみたい。",
                              offline=True)
-        emotion, answer = parse_reply(_THINK_RE.sub("", resp.get("message", {}).get("content", "")))
-        if is_unsafe(answer):
-            print(f"[会話] 安全のため言いかえました: {answer}")
+        if stream.unsafe and not stream.sentences:
+            print(f"[会話] 安全のため言いかえました: {stream.raw}")
             return SAFE_REPLY
-        return emotion, answer
+        if stream.unsafe:
+            print(f"[会話] 安全のため、とちゅうで止めました: {stream.raw}")
+        if not stream.sentences:
+            # 決まった形で文が取り出せなかった: 生の出力をログに残し、ふつうの読み方で取り出してみる
+            print(f"[会話] 返事の形が読めませんでした: {stream.raw[:300]!r}")
+            _, rest = expression.parse(_THINK_RE.sub("", stream.raw))
+            return stream.emotion, _TAG_RE.sub("", _SPEC_RE_ANY.sub("", rest)).split("{")[0]
+        return stream.emotion, stream
+
+    @staticmethod
+    def _log_stats(part, t_first):
+        """Ollama のくわしい時間（どこが遅いかを見る用）。"""
+        ns = 1e9
+        print(f"[時間] Ollama: 最初の文字まで {t_first or 0:.1f}秒"
+              f" / 読みこみ {part.get('load_duration', 0) / ns:.1f}秒"
+              f" / 指示 {part.get('prompt_eval_count', 0)}トークン {part.get('prompt_eval_duration', 0) / ns:.1f}秒"
+              f" / 作る {part.get('eval_count', 0)}トークン {part.get('eval_duration', 0) / ns:.1f}秒")
+
+    def warm_up(self):
+        """モデルを Mac のメモリに読みこんでおく（読みこみに4秒ほどかかるので、話しかけられる前に）。"""
+        def run():
+            try:
+                self._post("/api/generate", {"model": self.model, "keep_alive": KEEP_ALIVE}, 60)
+            except OSError:
+                pass
+        threading.Thread(target=run, daemon=True).start()
 
 
 class SimpleBrain:
@@ -482,7 +708,10 @@ class Voice:
         return np.clip(rms / (np.percentile(rms, 95) + 1e-6), 0, 1)
 
     def speak(self, text):
-        data, rate = self.synth(text)
+        self.play_audio(*self.synth(text))
+
+    def play_audio(self, data, rate):
+        """synth() で作った音を再生し、終わるまで待つ。"""
         self._env = self.envelope(data, rate, self._fps)
         self._start = time.monotonic()
         try:
@@ -646,6 +875,15 @@ class WhisperClient:
         return text.replace(" ", "").replace("　", "").strip()  # "" = 声ではなかった
 
 
+def loudest(pcm_bytes, rate=16000, frame=0.03):
+    """30ms ごとの音の大きさ（RMS、0〜1）の最大。Whisper サーバーの loudest と同じ。"""
+    x = np.frombuffer(pcm_bytes[:len(pcm_bytes) // 2 * 2], np.int16).astype(np.float32) / 32768
+    n = max(1, int(rate * frame))
+    if len(x) < n:
+        return float(np.sqrt((x * x).mean())) if len(x) else 0.0
+    return float(np.sqrt((x[:len(x) // n * n].reshape(-1, n) ** 2).mean(axis=1)).max())
+
+
 def pick_rate(device=None, want=16000):
     """録音のサンプリングレート。音声認識モデルは 16kHz 用なので、録れるなら 16kHz で録る
     （44.1kHz を渡すと Vosk の中で変換が1回ふえ、聞き取りが少し悪くなる）。"""
@@ -675,6 +913,10 @@ class Ears:
         # segmenter: 話しはじめ・終わりを見つける係（robot.vad.Segmenter、Silero VAD）。
         # あれば Vosk より小さな声に強い。Vosk は Whisper が使えないときの文字の係になる。
         self.segmenter = segmenter
+        self.async_stt = False       # listen() のときは書き起こしを別のスレッドで（耳を止めない）
+        self.enroll_hint = None      # () -> 顔の登録中か（Vosk の「うん」「ちがう」が要るので休まない）
+        self._jobs, self._done = queue.Queue(), queue.Queue()
+        self._worker = None
         self._rough = []
         self.gate = gate or MicGate()
         # transcriber(pcm_bytes, rate) -> 文字 / ""（声ではない）/ None（使えない）。Mac の Whisper など。
@@ -706,6 +948,11 @@ class Ears:
         self._quiet_left = 0   # あと何バイト「静か」が続けば、前の音を捨ててよいか
         self._loud_bytes = 0   # この発話で「声かも」だった音の長さ（バイト）
 
+    # これより小さい音（30ms ごとの大きさの最大、0〜1）は書き起こしに送らない。
+    # 2026-11-28 実際の音27件で、0.03 未満はどのモデルでも聞き取れず、聞き取れたのはほぼ 0.26 以上（最小 0.068）
+    MIN_LOUD = float(os.environ.get("ROBOT_MIN_LOUD", "0.03"))
+    # 区切った音（前後の余白 約1.2秒を含む）がこれより短いと、ちゃんとした言葉ではないとみる
+    WEAK_SECONDS = 1.6
     SPOT_MAX = 2.5   # 名前だけの呼びかけとみなす発話の長さ（秒）の上限
     SPOT_CONF = 0.9  # Vosk の自信がこれより低ければ、名前とみなさない
 
@@ -811,8 +1058,11 @@ class Ears:
         audio = self.segmenter.feed(pcm_bytes)
         if self.segmenter.speaking and not was_speaking and self.on_speech:
             self.on_speech()
-        # Vosk は重いので、だれかが話している間だけ動かす（Pi 4 の CPU が足りず、音の処理がおくれていた）
-        if self.segmenter.speaking or audio is not None:
+        # Vosk は重いので、だれかが話している間だけ動かす（Pi 4 の CPU が足りず、音の処理がおくれていた）。
+        # 書き起こし（Whisper）が使えて、音がたまっているときは休む（文字は Whisper が作る）
+        catching_up = (self.transcriber is not None and self.q.qsize() > self.CATCH_UP
+                       and not (self.enroll_hint and self.enroll_hint()))
+        if (self.segmenter.speaking or audio is not None) and not catching_up:
             chunks = list(self.segmenter.buf) if not was_speaking else [pcm_bytes]  # 話しはじめは前の音から
             for c in chunks:
                 if self.rec.AcceptWaveform(c):
@@ -832,9 +1082,36 @@ class Ears:
         self.timing = {"end": t_end, "lag": self.lag, "stt": 0.0}
         if self.on_listen:
             self.on_listen(rough)
+        if self.transcriber and self.async_stt:
+            # 書き起こし（Mac まで 0.4〜2秒）を待つあいだも、耳は次の音を聞きつづける。
+            # 前はここで待っていたので音がたまり、「処理がおくれています」で捨てられて言葉がくずれていた
+            self._jobs.put((epoch, audio, rough, spotted, t_end))
+            return None
+        return self._finish(epoch, audio, rough, spotted, t_end)
+
+    def _stt_worker(self):
+        while True:
+            job = self._jobs.get()
+            try:
+                text = self._finish(*job)
+            except Exception as e:
+                print(f"[耳] 書き起こしのエラー: {e}")
+                text = None
+            if text:
+                self._done.put(text)
+
+    def _finish(self, epoch, audio, rough, spotted, t_end):
+        """区切った音を文字にする（Whisper、だめなら Vosk の当て推量）。"""
         text = rough
         if self.transcriber:
-            better = self.transcriber(audio, self.rate)
+            peak = loudest(audio)
+            # 小さい・短い音（物音・遠くの声・イモ自身の声の残り）は、聞きとれなくても「？」を出さない
+            weak = peak < self.MIN_LOUD or len(audio) / 2 / self.rate < self.WEAK_SECONDS
+            if peak < self.MIN_LOUD:   # 遠い声・ささやき: Whisper でも聞き取れず、作り話の元になる
+                print(f"[耳] 声が小さいので書き起こしません（いちばん大きい所 {peak:.3f}）")
+                better = ""
+            else:
+                better = self.transcriber(audio, self.rate)
             self.timing["stt"] = time.monotonic() - t_end
             if better is not None:  # "" は「声ではなかった」。Vosk の当て推量は使わない
                 text = better
@@ -845,7 +1122,7 @@ class Ears:
                     print(f"[耳] 名前だけ聞こえた（Vosk: {spotted}）")
                     text = spotted
                 if not text and self.on_unclear:
-                    self.on_unclear(rough)
+                    self.on_unclear(rough, weak)
         if text and self.gate.is_open() and self.gate.epoch == epoch:
             return text
         return None
@@ -880,7 +1157,10 @@ class Ears:
         return self.process((self.gate.epoch, pcm_bytes))
 
     STALL = 10.0        # マイクの音がこの秒数こなければ、録音を開きなおす
-    BACKLOG = 30        # 処理が追いつかず、たまった音がこれ以上なら古い音を捨てる（3秒ぶん）
+    BACKLOG = 80        # 処理が追いつかず、たまった音がこれ以上なら古い音を捨てる（8秒ぶん）
+    # 捨てると話の途中で区切りがやり直しになり、言葉がくずれる。少しおくれても捨てないほうがよい。
+    # たまった音がこれ以上のあいだは Vosk の当て推量を休み、声の区切り（Silero VAD）だけで追いつく
+    CATCH_UP = 8
     HEARTBEAT = 300.0   # この秒数ごとに「耳は動いている」とログに出す
 
     capture_cmd = None   # 例 ["arecord", ...]。あれば録音を別のプログラムにまかせる（下の _capture）
@@ -939,6 +1219,10 @@ class Ears:
         - ときどき、耳が動いていることと、たまっている音の数をログに出す
         """
         last_beat = time.monotonic()
+        if self.transcriber and self.segmenter and self._worker is None:
+            self.async_stt = True
+            self._worker = threading.Thread(target=self._stt_worker, daemon=True)
+            self._worker.start()
         while True:
             try:
                 with self._capture():
@@ -976,16 +1260,27 @@ class Ears:
                         text = self.process(item)
                         if text:
                             yield text
+                        while not self._done.empty():   # 別のスレッドで書き起こしおえた言葉
+                            yield self._done.get_nowait()
             except Exception as e:  # 録音が止まった・デバイスが抜けた
                 print(f"[耳] 録音のエラー: {e}。2秒後に開きなおします")
                 time.sleep(2)
 
 
 # ---------------------------------------------------------------- まとめ役
+def _takes(fn, name):
+    import inspect
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class Conversation:
     """聞いて・考えて・話す。顔への指示は events に積み、表示側が毎フレーム取り出す。"""
 
     FOLLOW_UP = 15.0  # 返事のあとこの秒数は、顔が見えなくても続けて聞く
+    FOLLOW_UP_QUESTION = 30.0  # イモが質問で終わったときは長めに（子どもは考えてから答える）
 
     def __init__(self, brain, voice=None, ears=None, get_image=None, is_attended=None,
                  wake_words=(), faces=None, memory=None, language=None):
@@ -1004,19 +1299,21 @@ class Conversation:
         self.is_sleeping = None           # () -> 眠っているか。眠っているあいだは名前を呼ばれたときだけ返事
         self.events = queue.Queue()
         self.last_reply = 0.0
+        self.asked = False   # 最後の返事が「？」で終わったか
         self._speak_lock = threading.Lock()
         self._thinking = False
         if ears is not None:
             ears.on_listen = self._on_listen
             ears.on_unclear = self._on_unclear
             ears.on_speech = self._on_speech
+            ears.enroll_hint = lambda: bool(self.enroll and self.enroll.active)
 
     def _expecting(self):
         """いま話しかけられていそうか（顔が見える・返事のすぐあと・顔の登録中）。"""
         if self.asleep():
             return False
         return bool((self.enroll and self.enroll.active)
-                    or time.monotonic() - self.last_reply < self.FOLLOW_UP
+                    or time.monotonic() - self.last_reply < self.follow_up()
                     or (self.is_attended and self.is_attended()))
 
     def _on_speech(self):
@@ -1034,16 +1331,19 @@ class Conversation:
             # 「聞いて考えはじめた」顔。まだ返事するか分からないので、前の返事の字幕は消さない
             self.events.put(("listen", 4))
 
-    def _on_unclear(self, rough=""):
+    def _on_unclear(self, rough="", weak=False):
         """声はしたけれど聞き取れなかった。待っている相手に分かるようにする。
 
         顔の登録で「あってる？」と聞いたあとは、Vosk が「うん」「ちがう」と聞いていればそれを使う。
+        weak: 小さい・短い音だった。話しかけられたとは言えないので「？」は出さず、考える顔をやめるだけ
+        （前は物音やイモ自身の声の残りにも「ん？ もういっかい いって？」と出し、こちらが話していないのに
+        聞き返されて、会話がちぐはぐになっていた）。
         """
         thinking, self._thinking = self._thinking, False
-        called = bool(rough and self.wake_words and contains_any(rough, self.wake_words))
+        called = bool(rough and self.wake_words and is_called(rough, self.wake_words))
         if self.asleep() and not called:  # 眠っているあいだの物音・話し声には反応しない
             return
-        if (rough and self.wake_words and contains_any(rough, self.wake_words)
+        if (rough and self.wake_words and is_called(rough, self.wake_words)
                 and not (self.enroll and self.enroll.active)):
             # 「イモ…」と呼ばれたのに、そのあとが聞き取れなかった: 呼ばれたことには答えて、もう一度聞く
             self.events.put(("heard", 0))
@@ -1053,6 +1353,8 @@ class Conversation:
             self.handle(rough)
         elif self.enroll and self.enroll.active:  # 名前を待っている: 声と字幕で聞きなおす（何回かまで）
             self.enroll.on_unclear(self._answer)
+        elif thinking and weak:
+            self.events.put(("neutral", 0.5))
         elif thinking:  # 聞き取れなかったことを、はっきり見せる（？の顔と字幕）
             print("[聞きとれず] もういっかい たのむ")
             self.events.put(("unclear", 0))
@@ -1069,7 +1371,8 @@ class Conversation:
         heard = queue.Queue()
         threading.Thread(target=self._reply_loop, args=(heard,), daemon=True).start()
         if getattr(self.ears, "on_unclear", None):  # 「聞きとれず」も返事と同じスレッドで（順番がまざらないように）
-            self.ears.on_unclear = lambda rough="": heard.put((self._on_unclear, rough))
+            self.ears.on_unclear = lambda rough="", weak=False: heard.put(
+                (lambda r: self._on_unclear(r, weak), rough))
         for text in self.ears.listen():
             heard.put((self.handle, text))
 
@@ -1087,15 +1390,19 @@ class Conversation:
     def should_reply(self, text):
         if self.enroll and self.enroll.active:  # 顔の登録の途中（「うん」も聞く）
             return True
-        if contains_any(text, self.wake_words):  # 「芋」1文字でも呼ばれたことになる
+        if is_called(text, self.wake_words):  # 「芋」1文字でも呼ばれたことになる（「イモが…」はのぞく）
             return True
         if self.asleep():  # 眠っているあいだは、名前を呼ばれたときだけ起きて返事する
             return False
         if len(text) < 2:
             return False
-        if time.monotonic() - self.last_reply < self.FOLLOW_UP:
+        if time.monotonic() - self.last_reply < self.follow_up():
             return True
         return self.is_attended is None or self.is_attended()
+
+    def follow_up(self):
+        """返事のあと、顔が見えなくても続けて聞く秒数。イモが聞き返したあとは長めに待つ。"""
+        return self.FOLLOW_UP_QUESTION if self.asked else self.FOLLOW_UP
 
     def handle(self, text):
         if not self.should_reply(text):
@@ -1130,27 +1437,104 @@ class Conversation:
         if self.get_image and wants_look(text) and self.brain.vision:
             image = self.get_image()
         t_ask = time.monotonic()
-        emotion, answer = self.brain.reply(self._with_speaker(text), image)
-        print(f"[{emotion}] {answer}")
-        self._log_timing(t_ask)
+        emotion, answer, params = self._think_and_speak(self._with_speaker(text), image, t_ask)
         if self.memory:
             self.memory.add_turn(text, answer)
         if self.language:
             self.language.on_turn(text, answer)
-        params = expression.compose(getattr(self.brain, "last_face", None))
+        if params:
+            self.events.put(("uncompose", 1.5))
+        self.events.put((emotion, 1.5))
+        self.last_reply = time.monotonic()
+        self.asked = answer.rstrip().endswith(("？", "?"))
+        return emotion, answer
+
+    def _show_reply(self, emotion, spec, answer):
+        """返事の顔を出す。AI が組み立てた顔の部品があれば、その顔の指定を返す。"""
+        params = expression.compose(spec)
         if params:  # AI が組み立てた、その場の顔
-            print(f"[顔の部品] {expression.to_text(self.brain.last_face)}")
+            print(f"[顔の部品] {expression.to_text(spec)}")
             self.events.put(("compose", (emotion, params)))
         self.events.put((emotion, 60))
         sign = yes_no(answer)
         if sign:  # はい・いいえは顔でもはっきり見せる（うなずく・首をふる、〇・×）
             self.events.put(("sign", sign))
-        self._speak(answer)
-        if params:
-            self.events.put(("uncompose", 1.5))
-        self.events.put((emotion, 1.5))
-        self.last_reply = time.monotonic()
-        return emotion, answer
+        return params
+
+    def _think_and_speak(self, text, image, t_ask):
+        """考えながら話す: AI が1文作るたびに声にして、前の文を話しているあいだに次を作る。
+
+        前は返事を全部作り終え、全部を声にしてから話していた。いまは1文目ができたらすぐ話す。
+        作りながら返せない頭脳（Claude・簡単会話）は、今までどおり全部できてから話す。
+        """
+        clips = queue.Queue()   # (感情, 顔の部品, 文, 声) / None = おわり
+        result = {}
+
+        def on_sentence(emotion, spec, sentence):
+            if sentence is None:   # 顔の部品だけ（話しはじめたあとに届いた）
+                clips.put((emotion, spec, None, None))
+                return
+            audio = None
+            if self.voice:
+                try:
+                    audio = self.voice.synth(sentence.strip())
+                except Exception as e:
+                    print(f"[会話] 声にできませんでした（{e}）")
+            clips.put((emotion, spec, sentence.strip(), audio))
+
+        def work():
+            try:
+                if _takes(self.brain.reply, "on_sentence"):
+                    result["reply"] = self.brain.reply(text, image, on_sentence=on_sentence)
+                else:   # 作りながら返せない頭脳（簡単会話など）
+                    result["reply"] = self.brain.reply(text, image)
+            except Exception as e:
+                result["error"] = e
+            finally:
+                clips.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+        params, said, first = None, [], True
+        with self._speak_lock:
+            try:
+                while True:
+                    clip = clips.get()
+                    if clip is None:
+                        break
+                    emotion, spec, sentence, audio = clip
+                    if sentence is None:   # 話している途中で顔の部品が届いた: 顔を組み立てなおす
+                        if not first and params is None and self.brain_face_parts():
+                            params = expression.compose(spec)
+                            if params:
+                                print(f"[顔の部品] {expression.to_text(spec)}")
+                                self.events.put(("compose", (emotion, params)))
+                        continue
+                    if first:
+                        first = False
+                        self._log_timing(t_ask, first=True)
+                        params = self._show_reply(emotion, spec if self.brain_face_parts() else None,
+                                                  sentence)
+                        if self.ears and self.voice:
+                            self.ears.mute(True)
+                    said.append(sentence)
+                    self.events.put(("caption", " ".join(said)))
+                    if self.voice and audio is not None:
+                        self.voice.play_audio(*audio)
+            finally:
+                if not first and self.ears and self.voice:
+                    self.ears.mute(False)
+        if "error" in result:
+            raise result["error"]
+        emotion, answer = result["reply"]
+        print(f"[{emotion}] {answer}")
+        self._log_timing(t_ask)
+        if first:   # 作りながらは返ってこなかった: 今までどおり、全部を話す
+            params = self._show_reply(emotion, getattr(self.brain, "last_face", None), answer)
+            self._speak(answer)
+        return emotion, answer, params
+
+    def brain_face_parts(self):
+        return getattr(self.brain, "face_parts", True)
 
     def _family_names(self):
         if not self.faces:
@@ -1181,11 +1565,14 @@ class Conversation:
             self._answer("joy", "いま べつの えを かいてるところ。まっててね。")
         return True
 
-    def _log_timing(self, t_ask):
+    def _log_timing(self, t_ask, first=False):
         """どこで時間がかかっているかをログに出す（返事がおそいときの調べもの用）。"""
         tm = getattr(self.ears, "timing", None) or {}
         now = time.monotonic()
         if not tm.get("end") or now - tm["end"] > 120:
+            return
+        if first:
+            print(f"[時間] 1文目まで: 考える {now - t_ask:.1f}秒 / 話し終わりから声まで {now - tm['end']:.1f}秒")
             return
         print(f"[時間] おくれ {tm.get('lag', 0):.1f}秒 / 書き起こし {tm.get('stt', 0):.1f}秒"
               f" / 考える {now - t_ask:.1f}秒 / 話し終わりから返事まで {now - tm['end']:.1f}秒")
@@ -1216,6 +1603,7 @@ class Conversation:
         self._speak(text)
         self.events.put((emotion, 1.5))
         self.last_reply = time.monotonic()
+        self.asked = text.rstrip().endswith(("？", "?"))
 
     def who(self):
         """いま話している（見えている）人の呼び名。わからなければ None。"""

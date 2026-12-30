@@ -137,12 +137,12 @@ SPR_STAR = _sprite(
     ".##.....##.",
     "##.......##",
 )
-SPR_HAPPY = _sprite(       # ^ の形の笑い目
-    "...#####...",
-    "..#######..",
-    ".###...###.",
+SPR_HAPPY = _sprite(       # ⊓ の形の笑い目（四角い目に合わせて角ばった形）
+    "###########",
+    "###########",
     "###.....###",
-    "##.......##",
+    "###.....###",
+    "###.....###",
 )
 SPR_SQUEEZE = _sprite(     # > の形のぎゅっとつぶった目（右目は左右反転）
     "##.......",
@@ -565,17 +565,17 @@ class Face:
             self._stamp(spr, cx, cy, cols, s, s * max(squash, 0.12), flip=(side > 0))
             return
 
-        b_full = 7 * size
+        # 目は四角（正方形）。まばたき・細め目は上下からつぶれて横長の四角になる
+        b_full = 6.5 * size
         b = b_full * p["open"] * blink * squint
-        a = 5.5 * size
-        if b < 0.9:  # 閉じた目は横一本線（少し下に弧）
-            for x in range(round(cx - a + 1), round(cx + a - 1)):
-                u = (x + 0.5 - cx) / a
-                self._put(x, cy + (1 if abs(u) < 0.6 else 0), self.c_main)
+        a = 6.5 * size
+        if b < 0.9:  # 閉じた目はまっすぐ横一本線
+            for x in range(round(cx - a), round(cx + a)):
+                self._put(x, cy, self.c_main)
             return
         X, Y = self._xs, self._ys
         ddx, ddy = (X - cx) / a, (Y - cy) / b
-        mask = np.abs(ddx) ** 2.6 + np.abs(ddy) ** 2.6 <= 1
+        mask = (np.abs(ddx) <= 1) & (np.abs(ddy) <= 1)
         top = cy - b
         h = 2 * b
         u_in = ddx * -side  # 内側ほど +1
@@ -584,8 +584,12 @@ class Face:
             mask &= Y >= top + h * (lt + tilt * 0.5 * u_in)
         lb = p["lid_bot"]
         if lb > 0.01:
-            ey = cy + b - lb * h + 0.65 * h
-            mask &= ((X - cx) / (0.8 * 2 * a)) ** 2 + ((Y - ey) / (0.65 * h)) ** 2 > 1
+            # 少しなら下をまっすぐ切り、多ければ真ん中を四角く切りかく（⊓ の形の笑い目）
+            flat = min(lb, 0.15)
+            mask &= Y <= cy + b - flat * h
+            if lb > flat:
+                notch = max(cy + b - lb * h, cy - b * 0.1)
+                mask &= ~((np.abs(X - cx) < 0.55 * a) & (Y > notch))
         self.img[mask] = self.c_main
         self.img[mask & (Y > cy + b * 0.5)] = self.c_shade
         if b >= 3.5:  # 光（四角いハイライト）
@@ -613,15 +617,23 @@ class Face:
         return 1 - 0.55 * self._hmm() if side > 0 else 1.0
 
     def _draw_spiral(self, cx, cy, size):
-        rot = self.t * 6
-        turns = 2.6
-        r_max = 5.5 * size
-        th = 0.0
-        while th < turns * 2 * math.pi:
-            r = 0.6 + r_max * th / (turns * 2 * math.pi)
-            self._put(math.floor(cx + r * math.cos(th + rot)),
-                      math.floor(cy + r * math.sin(th + rot)), self.c_main)
-            th += 0.12
+        """四角いうずまき（カクカク回る）。"""
+        rot = int(self.t * 4) % 4  # 1/4 回転ずつ向きを変える
+        cx, cy = round(cx), round(cy)
+        x = y = 0
+        dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
+        r_max = round(6 * size)
+        step, d = 1, 0
+        while True:
+            for _ in range(2):
+                ux, uy = dirs[(d + rot) % 4]
+                for _ in range(step):
+                    if max(abs(x), abs(y)) > r_max:
+                        return
+                    self._put(cx + x, cy + y, self.c_main)
+                    x, y = x + ux, y + uy
+                d += 1
+            step += 2
 
     def _draw_brows(self, dx, dy):
         p = self.params

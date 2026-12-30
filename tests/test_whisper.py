@@ -246,3 +246,40 @@ def test_bare_name_kept_only_when_sure():
     assert ws.clean("イモ", sure_name=ws.name_is_sure(unsure, 0.6)) == ""
     assert ws.clean("イモ!", sure_name=ws.name_is_sure(sure, 0.1)) == ""    # 声が短すぎる（MIN_VOICE 0.15 未満）
     assert ws.clean("イモ、おはよう") == "イモ、おはよう"
+
+
+def test_server_saves_heard_audio_and_keeps_only_recent(tmp_path):
+    path = Path(__file__).resolve().parent.parent / "tools" / "whisper_server.py"
+    spec = importlib.util.spec_from_file_location("ws", path)
+    ws = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ws)
+
+    class Eng:
+        kind, model = "fake", "fake"
+
+        def transcribe(self, audio, segments=False, prompt=None):
+            seg = {"text": "イモ、おはよう", "no_speech_prob": 0.1, "avg_logprob": -0.2,
+                   "compression_ratio": 1.0}
+            return ("イモ、おはよう", ([seg], [seg])) if segments else ("イモ、おはよう", [seg])
+
+    saver = ws.Saver(str(tmp_path), keep=2)
+    srv = HTTPServer(("127.0.0.1", 0), ws.make_handler(Eng(), saver))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes((0.3 * 32767 * np.sin(np.arange(16000) / 4)).astype(np.int16).tobytes())
+    try:
+        for _ in range(3):
+            text = cv.WhisperClient(f"http://127.0.0.1:{srv.server_port}")(
+                out.getvalue()[44:], 16000)
+            assert text == "イモ、おはよう"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    wavs = sorted(tmp_path.glob("*.wav"))
+    assert len(wavs) == 2
+    info = json.loads(wavs[-1].with_suffix(".json").read_text(encoding="utf-8"))
+    assert info["text"] == "イモ、おはよう" and info["segments"][0]["avg_logprob"] == -0.2

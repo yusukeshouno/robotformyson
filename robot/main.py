@@ -248,11 +248,35 @@ def start_arms(args):
     return ArmMotion(), link
 
 
+class _Stamped:
+    """ログの各行の頭に時刻（時:分:秒）を付ける。いつ眠った・いつ聞こえた、の間隔が分かるように。"""
+
+    def __init__(self, out):
+        self.out, self.fresh = out, True
+
+    def write(self, text):
+        import time as _t
+        for part in text.splitlines(keepends=True):
+            if self.fresh and part.strip():
+                self.out.write(_t.strftime("%H:%M:%S "))
+            self.out.write(part)
+            self.fresh = part.endswith("\n")
+        return len(text)
+
+    def flush(self):
+        self.out.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.out, name)
+
+
 def main(argv=None):
     try:  # ログに1行ずつすぐ書く（ファイルに出すと、ためこまれて落ちたときに消えるため）
         sys.stdout.reconfigure(line_buffering=True)
     except (AttributeError, ValueError):
         pass
+    if not sys.stdout.isatty():
+        sys.stdout = _Stamped(sys.stdout)
     args = parse_args(argv)
     pygame.display.init()
     pygame.font.init()
