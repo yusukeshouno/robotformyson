@@ -73,3 +73,34 @@ def test_name_inside_another_word_is_not_a_call():
         assert not cv.is_called(s, w), s
     for s in ("イモ、おはよう", "いも、おはよう", "ねえいも", "ねえ、いも", "おはようイモ", "おはよういも", "おやすみいも", "芋"):
         assert cv.is_called(s, w), s
+
+
+def test_family_talk_about_the_name_is_not_a_call():
+    w = cv.wake_variants("イモ")
+    for s in ("イモじゃなくて油気を取るやつね", "最近なんだけどイモじゃないけど", "イモは向きがあるじゃん",
+              "イモプラス3だというのか", "これは、イモカーちゃんです", "イモも食べるよ", "イモ持っていくの?",
+              "イモも軽いのでいいやって"):
+        assert not cv.is_called(s, w), s
+    for s in ("イモはなにが好き？", "イモってなんさい？", "イモ、ハチメツって何?", "イモすごいね", "イモイモ",
+              "イモだいすき", "イモも遊ぶ？", "イモ聞いてる？"):
+        assert cv.is_called(s, w), s
+
+
+def test_habits_are_stopped_after_two_uses():
+    v = Variety(random.Random(4))
+    v.add("カレーを食べたんだね！")
+    assert v.habits() == []
+    v.add("公園に行ったんだね！とっても楽しそう。")
+    assert len(v.habits()) == 1 and "〜なんだね" in v.hint()
+
+
+def test_last_drawing_is_told_to_the_brain():
+    import time
+    b = Echo("イモ", 10)
+    b.variety = Variety()
+    b.drawn = ("アイスクリーム", time.monotonic())
+    b.reply("なに かいたの？")
+    assert "アイスクリーム" in b.sent
+    b.drawn = ("アイスクリーム", time.monotonic() - b.STALE - 1)
+    b.reply("なに かいたの？")
+    assert "アイスクリーム" not in b.sent

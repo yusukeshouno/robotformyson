@@ -31,6 +31,13 @@ MOVES = (
     ("self", "机の上のロボットならではの、自分の話をする", 1),
 )
 
+# くり返しやすい言い方: (見つけ方, 伝える文)。直前の返事で2回以上使っていたら、今回は止める
+HABITS = (
+    (re.compile(r"(なん|た|る|い)?ん?だ(よ)?ね[！!。]"), "「〜だね」「〜なんだね」と相手の言葉をくり返して受ける"),
+    (re.compile(r"とっても|とても"), "「とっても」"),
+    (re.compile(r"かな[？?]"), "「〜かな？」で終わる"),
+)
+
 _SENT = re.compile(r"[^。！？!?…]+")
 _PUNCT = re.compile(r"[\s　、,「」『』ー〜~]")
 
@@ -74,6 +81,11 @@ class Variety:
                 out.append(x)
         return out[:MAX_AVOID]
 
+    def habits(self):
+        """直前3つの返事のうち2つ以上に出た、くせのある言い方。"""
+        last = list(self.answers)[-3:]
+        return [text for pat, text in HABITS if sum(bool(pat.search(a)) for a in last) >= 2]
+
     def pick_move(self):
         pool = [m for m in MOVES if m[0] not in self.moves]
         if self.answers and self.answers[-1].rstrip().endswith(("？", "?")):
@@ -88,6 +100,9 @@ class Variety:
         avoid = self.avoid()
         if avoid:
             lines.append("さっき使ったので今回は使わない言い方: " + "、".join(f"「{a}」" for a in avoid))
+        habits = self.habits()
+        if habits:
+            lines.append("つづいているので今回はしない話し方: " + "、".join(habits))
         return "（ロボットへの伝言。声に出さない。" + "。".join(lines) + "）"
 
 

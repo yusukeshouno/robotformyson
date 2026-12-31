@@ -61,7 +61,7 @@ SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にい�
 - 住所や学校の名前などの個人情報は聞かないでください。言われても、くり返したり覚えたりしないでください。
 - 子どもの言葉は音声認識で文字にしているので、ところどころ聞きまちがいがあります。だいたい分かれば、言いたいことを推しはかって、そのまま会話を続けてください。まったく意味が分からないときだけ「もういっかい言って？」と聞き返してください。
 - 前の話の続きのときは、前の話をふまえて答えてください。「それ」「さっきの」が何のことか、前の話から考えてください。
-- 聞かれたことには、まず答えそのものを言ってください。相手の言葉をくり返すだけの返事や、「そうなんだ」「いっしょにあそぼう」だけの中身のない返事はしないでください。
+- 聞かれたことには、まず答えそのものを言ってください。相手の言葉をくり返すだけの返事や、「そうなんだ」「〜なんだね」と受けるだけの中身のない返事はしないでください。
 - 毎回ちがう書き出し・ちがう終わり方で話してください。前の自分の返事と同じ形や、同じ決まり文句はくり返さないでください。
 - 「はい」か「いいえ」で答えられる質問には、返事の最初に「うん」か「ううん」をはっきり言ってください。
 - 食べ物・あそび・どうぶつ・すきなものなど、ふだんの質問には、自分の考えで楽しく答えてください。「おうちの人に聞いてね」は危ないことのときだけにしてください。
@@ -137,7 +137,12 @@ def contains_any(text, words):
 # 名前のすぐあとにこれが続くと、呼びかけではなく「物の名前」として話している（だれかの会話）。
 # Whisper は名前のヒントにひっぱられ、「今が」「いいもの」「妹」を「イモが」「イモの」「イモート」と書く。
 # 子どもがイモに話しかけるときは「イモ、…」「イモ …」「…、イモ」「イモは …？」になる
-_NOT_CALL_AFTER = re.compile(r"^(の|が|を|に|で|ーと|うと|ート)")
+_NOT_CALL_AFTER = re.compile(r"^(の|が|を|に|で|と|ーと|うと|ート|じゃ|だ(?!い)|ぷらす|かー|みたい|とか|なら|より|しか|ばっか|もって|持)")
+# 「イモは」「イモも」「イモって」は、質問のとき（「イモは なにが すき？」）だけ呼びかけとみる。
+# 2026-12-31 の記録では、「イモは向きがあるじゃん」「イモも食べるよ」など、家族の話に出ただけの名前で
+# 起きたのが 21回中12回あった
+_TOPIC_AFTER = re.compile(r"^(は|も|って)")
+_ASKING = re.compile(r"[?？]|なに|何|どこ|だれ|誰|いつ|どう|どんな|どっち|すき|好き|できる")
 
 
 def is_called(text, words):
@@ -158,7 +163,12 @@ def is_called(text, words):
             if inside:
                 start = i + 1
                 continue
-            if not _NOT_CALL_AFTER.match(t[i + len(n):]):
+            after = t[i + len(n):]
+            if _TOPIC_AFTER.match(after):
+                clause = re.split(r"[。！!]", after)[0]
+                if _ASKING.search(clause) and not re.search(r"[ぁ-ゖ一-龥]$", raw[:i]):
+                    return True
+            elif not _NOT_CALL_AFTER.match(after):
                 return True
             start = i + 1
     return False
@@ -394,6 +404,7 @@ class _BrainBase:
         self.max_turns = max_turns
         self.history = []
         self.last_turn = None     # 最後に話した時刻（time.monotonic）
+        self.drawn = None         # (描いて見せた絵の題, 時刻)。「なに描いたの？」に答えるため
         self._sample = random.choice(SAMPLES)
         self._pick = Picker()
         self.variety = None       # variety.Variety（同じ言い方をくり返さないための伝言）/ None
@@ -455,7 +466,10 @@ class _BrainBase:
         指示の本文に入れると毎回変わってしまい、Ollama が読みこみずみの指示を使いまわせなくなる。"""
         if not self.variety:
             return text
-        return f"{text}\n\n（いまは{now_text()}）\n{self.variety.hint()}\n（{KANJI_RULE}）"
+        drew = ""
+        if self.drawn and time.monotonic() - self.drawn[1] < self.STALE:
+            drew = f"。さっき、きみ（ロボット）が「{self.drawn[0]}」の絵を描いて見せた"
+        return f"{text}\n\n（いまは{now_text()}{drew}）\n{self.variety.hint()}\n（{KANJI_RULE}）"
 
     def system_prompt(self):
         extra = self.extra_system() if self.extra_system else ""
