@@ -192,8 +192,10 @@ class SentenceStream:
     文の数・長さの決まりは shorten() と同じ。
     """
 
-    def __init__(self, face_parts=True, max_sentences=MAX_SENTENCES, max_chars=MAX_CHARS):
+    def __init__(self, face_parts=True, max_sentences=MAX_SENTENCES, max_chars=MAX_CHARS, skills=None):
         self.face_parts = face_parts
+        self.skills = skills   # skills.Skills / None
+        self.skill = None      # AI が選んだ機能 (名前, 渡す言葉)
         self.max_sentences, self.max_chars = max_sentences, max_chars
         self.raw = ""
         self.emotion, self.spec = "neutral", None
@@ -234,6 +236,16 @@ class SentenceStream:
         if "<think>" in text and not re.search(r"</think>", text) and not final:
             return []
         text = _THINK_RE.sub("", text)
+        if self.skills:
+            found = self.skills.find(text)
+            if found:      # できることを選んだ: ここで終わり（続きは話さない）
+                self.skill, self.done, self.head = found[:2], True, True
+                return []
+            at = self.skills.partial(text)
+            if at is not None:     # タグの途中。閉じるまで待つ（最後まで閉じなければ、なかったことに）
+                if not final:
+                    return []
+                text = text[:at]
         body = self._split_head(text, final)
         if body is None:
             return []
@@ -291,7 +303,7 @@ class SentenceStream:
         """もう受けとらなくてよいか（話す文がそろい、顔の部品も届いた）。"""
         if not self.done:
             return False
-        return (self.spec is not None or not self.face_parts or self.unsafe
+        return (self.spec is not None or not self.face_parts or self.unsafe or self.skill is not None
                 or len(self.raw) > 400)
 
 
@@ -368,6 +380,8 @@ class _BrainBase:
         self.fallback = None  # つながらないときに代わりに答える頭脳（SimpleBrain）
         self.face_parts = True  # 返事のたびに、顔の部品の組み合わせも考えてもらう
         self.last_face = None   # 直前の返事で AI が選んだ顔の部品（expression.parse の辞書）
+        self.skills = None      # skills.Skills（会話から機能を選ぶ）/ None
+        self.last_skill = None  # 直前の返事で AI が選んだ機能 (名前, 渡す言葉)
 
     def reply(self, text, image_jpeg=None, on_sentence=None):
         """(感情, 返事) を返す。通信エラーでも例外にせず、謝る返事を返す。
@@ -382,7 +396,7 @@ class _BrainBase:
         if self.last_turn is not None and time.monotonic() - self.last_turn > self.STALE:
             self.history = self.history[-4:]   # 時間がたったら、直前の2往復だけ残して新しい話として始める
         self.last_turn = time.monotonic()
-        self.last_face = None
+        self.last_face = self.last_skill = None
         self.streamed = False   # on_sentence で返事を全部わたしたか
         try:
             if on_sentence is not None:
@@ -395,6 +409,9 @@ class _BrainBase:
             return e.emotion, e.answer
         if isinstance(answer, SentenceStream):   # 作りながら返した: 話した文がそのまま返事
             stream = answer
+            if stream.skill:
+                self.last_skill = stream.skill
+                return stream.emotion, ""
             spec, answer = stream.spec, stream.text
             self.streamed = bool(stream.sentences)
         else:
@@ -416,6 +433,14 @@ class _BrainBase:
         self.history = self.history[-2 * self.max_turns:]
         return emotion, answer
 
+    def remember(self, text, name, arg, spoken):
+        """機能を使ったことを履歴に残す。タグも残す: 文だけだと、次からタグを書かずに
+        「はかるね」と言うだけになりやすい（モデルは履歴の自分をまねするため）。"""
+        self.last_turn = time.monotonic()
+        self.history += [{"role": "user", "content": text},
+                         {"role": "assistant", "content": f"[{name}:{arg}] {spoken}".strip()}]
+        self.history = self.history[-2 * self.max_turns:]
+
     def with_notes(self, text):
         """今回の発話に、いまの日時と話し方の伝言を付ける（履歴には残さない）。
 
@@ -427,6 +452,8 @@ class _BrainBase:
     def system_prompt(self):
         extra = self.extra_system() if self.extra_system else ""
         base = self.system + ("\n" + expression.PROMPT_HINT if self.face_parts else "")
+        if self.skills:
+            base += "\n" + self.skills.prompt()
         return base + ("\n" + extra if extra else "")
 
     def _ask(self, text, image_jpeg, on_sentence=None):
@@ -477,7 +504,12 @@ class ClaudeBrain(_BrainBase):
             raise BrainError("sad", "ごめんね、うまく かんがえられなかった。")
         if resp.stop_reason == "refusal":
             return "sad", "ごめんね、そのおはなしは できないんだ。"
-        return parse_reply("".join(b.text for b in resp.content if b.type == "text"))
+        raw = "".join(b.text for b in resp.content if b.type == "text")
+        if self.skills and self.skills.find(raw):
+            stream = SentenceStream(skills=self.skills)
+            stream.feed(raw, final=True)
+            return "neutral", stream
+        return parse_reply(raw)
 
 
 Brain = ClaudeBrain  # 以前の名前
@@ -579,7 +611,7 @@ class OllamaBrain(_BrainBase):
         if self._caps and "thinking" in self._caps:
             body["think"] = False  # 子どもとの会話では考えこまず、すぐ答える
         path = "/api/chat"
-        stream = SentenceStream(face_parts=self.face_parts)
+        stream = SentenceStream(face_parts=self.face_parts, skills=self.skills)
         if self.model.startswith("gemma4") and not image_jpeg:
             # gemma4 は、ふつうに頼むと「空の考え」の記号だけを書きつづけ、文字のない返事になることがある
             # （2026-12-30 の実測で 30回中15回）。返事の最初の「[」まで書いて渡すと 30回中0回になった
@@ -645,6 +677,9 @@ class OllamaBrain(_BrainBase):
             print(f"[会話] Ollama ({self.url}) につながりません（{e}）")
             raise BrainError("sad", "ごめんね、かんがえる コンピューターに つながらないみたい。",
                              offline=True)
+        if stream.skill:
+            self._last_ok = time.monotonic()
+            return stream.emotion, stream
         if stream.unsafe and not stream.sentences:
             print(f"[会話] 安全のため言いかえました: {stream.raw}")
             return SAFE_REPLY
@@ -1417,6 +1452,7 @@ class Conversation:
             from .faces import EnrollDialog
             self.enroll = EnrollDialog(faces, show=lambda t: self.events.put(("caption", t)))
         self.artist = None                # drawing.Artist（お絵かき）/ None
+        self.skills = None                # skills.Skills（会話から選ぶ機能）/ None
         self.is_sleeping = None           # () -> 眠っているか。眠っているあいだは名前を呼ばれたときだけ返事
         self._pick = Picker()             # 決まった受け答えを、直前と同じにしない
         self.events = queue.Queue()
@@ -1462,6 +1498,8 @@ class Conversation:
         聞き返されて、会話がちぐはぐになっていた）。
         """
         thinking, self._thinking = self._thinking, False
+        if self.telling():     # お話の途中の物音では、聞き返さない
+            return
         called = bool(rough and self.wake_words and is_called(rough, self.wake_words))
         if self.asleep() and not called:  # 眠っているあいだの物音・話し声には反応しない
             return
@@ -1530,7 +1568,23 @@ class Conversation:
         """返事のあと、顔が見えなくても続けて聞く秒数。イモが聞き返したあとは長めに待つ。"""
         return self.FOLLOW_UP_QUESTION if self.asked else self.FOLLOW_UP
 
+    def telling(self):
+        """絵つきのお話を読んでいる途中か。"""
+        story = self.skills.get("story") if self.skills else None
+        return story if story and story.active else None
+
     def handle(self, text):
+        story = self.telling()
+        if story:       # お話の途中: 「やめて」か名前を呼ばれたら終わる。ほかの声には返事しない
+            self._thinking = False
+            self.events.put(("neutral", 0.5))
+            if story.hear(text, self):
+                print(f"[お話] やめました（{text}）")
+                self.events.put(("heard", 0))
+                self._answer("neutral", "わかった。おはなしは ここまでに するね。")
+            else:
+                print(f"[聞こえた（お話の途中）] {text}")
+            return None
         if not self.should_reply(text):
             print(f"[聞こえた（無視）] {text}")
             if self._thinking:
@@ -1558,12 +1612,23 @@ class Conversation:
             return None
         if self.artist and self._maybe_draw(text):
             return None
+        if self.skills:      # 決まった頼み方なら、AI を待たずに
+            hit = self.skills.direct(text)
+            if hit:
+                self._use_skill(*hit, text)
+                return None
         self.events.put(("think", 60))
         image = None
         if self.get_image and wants_look(text) and self.brain.vision:
             image = self.get_image()
         t_ask = time.monotonic()
         emotion, answer, params = self._think_and_speak(self._with_speaker(text), image, t_ask)
+        chosen = getattr(self.brain, "last_skill", None)
+        if chosen:           # AI が機能を選んだ
+            if params:
+                self.events.put(("uncompose", 0.3))
+            self._use_skill(*chosen, text)
+            return None
         if self.memory:
             self.memory.add_turn(text, answer)
         if self.language:
@@ -1574,6 +1639,21 @@ class Conversation:
         self.last_reply = time.monotonic()
         self.asked = answer.rstrip().endswith(("？", "?"))
         return emotion, answer
+
+    def _use_skill(self, name, arg, text):
+        print(f"[できること] {name}: {arg}")
+        try:
+            spoken = self.skills.get(name).run(arg, text, self)
+        except Exception as e:
+            print(f"[できること] {name} でエラー: {e}")
+            self._answer("sad", "ごめんね、うまく できなかった。")
+            return
+        if spoken:
+            self.remember(text, name, arg, spoken)
+
+    def remember(self, text, name, arg, spoken):
+        if hasattr(self.brain, "remember"):
+            self.brain.remember(text, name, arg, spoken)
 
     def _show_reply(self, emotion, spec, answer):
         """返事の顔を出す。AI が組み立てた顔の部品があれば、その顔の指定を返す。"""
@@ -1663,6 +1743,8 @@ class Conversation:
         if "error" in result:
             raise result["error"]
         emotion, answer = result["reply"]
+        if getattr(self.brain, "last_skill", None):   # 話すのは、えらんだ機能のほう
+            return emotion, answer, params
         print(f"[{emotion}] {answer}")
         self._log_timing(t_ask)
         if first:   # 作りながらは返ってこなかった: 今までどおり、全部を話す
@@ -1686,21 +1768,25 @@ class Conversation:
         if not req:
             return False
         kind, subject = req
+        if kind != "portrait":
+            subject = (f"子どもの たのみ「{subject}」（なにを描いてほしいか読みとって描く。"
+                       "とくになければ、すきなものを描く）")
+        self.start_drawing(kind, subject)
+        return True
+
+    def start_drawing(self, kind, subject):
+        """お絵かきを始める。kind: portrait（目の前の人）/ picture（subject を描く）。"""
         image = call = None
         if kind == "portrait":
             image = self.get_image() if self.get_image else None
             if not image:
                 self._answer("confused", "かおが みえないよ。カメラの まえに きてね。")
-                return True
+                return
             call = self.who()
-        else:
-            subject = (f"子どもの たのみ「{subject}」（なにを描いてほしいか読みとって描く。"
-                       "とくになければ、すきなものを描く）")
         if self.artist.request(kind, subject=subject, image=image, call=call, asked=True):
             self._answer("excited", "いいよ！ どんなふうに かこうかな。ちょっと まってね。")
         else:
             self._answer("joy", "いま べつの えを かいてるところ。まっててね。")
-        return True
 
     def _log_timing(self, t_ask, first=False):
         """どこで時間がかかっているかをログに出す（返事がおそいときの調べもの用）。"""
@@ -1714,24 +1800,40 @@ class Conversation:
         print(f"[時間] おくれ {tm.get('lag', 0):.1f}秒 / 書き起こし {tm.get('stt', 0):.1f}秒"
               f" / 考える {now - t_ask:.1f}秒 / 話し終わりから返事まで {now - tm['end']:.1f}秒")
 
-    def _speak(self, text):
-        self.events.put(("caption", text))  # 字幕（スピーカーがなくても読める）
+    def _speak(self, text, sound=None):
+        """sound: 話す前に鳴らす音 (int16 の配列, サンプリング周波数)。"""
         if not self.voice:
+            self.events.put(("caption", text))  # 字幕（スピーカーがなくても読める）
             return
+        shown = text
+        if KANJI.search(text):    # 字幕は、まだ漢字を読めない子のために ひらがなで
+            jtalk = getattr(self.voice, "fallback", None) or self.voice
+            if getattr(jtalk, "dic", None):
+                shown = hiragana(fix_reading(text), jtalk)
         with self._speak_lock:  # 返事と あいさつが重ならないように
+            self.events.put(("caption", shown))
             # 話している間はマイクを閉じる。開くのは、話し終えて余韻の時間がたってから
             if self.ears:
                 self.ears.mute(True)
             try:
+                if sound is not None:
+                    self.voice.play_audio(*sound)
                 self.voice.speak(text)
             finally:
                 if self.ears:
                     self.ears.mute(False)
 
-    def say(self, text):
+    def say(self, text, sound=None):
         """自分から話す（あいさつ・レベルアップなど）。裏で話すのですぐ戻る。"""
         print(f"[ひとりごと] {text}")
-        threading.Thread(target=self._speak, args=(text,), daemon=True).start()
+        threading.Thread(target=self._speak, args=(text, sound), daemon=True).start()
+
+    def narrate(self, text):
+        """お話を読む。話し終わるまで待つ（顔や、つづけて聞く時間は変えない）。"""
+        print(f"[お話] {text}")
+        self._speak(text)
+        if not self.voice:       # 声がなければ、字幕を読む時間をとる
+            time.sleep(1.0 + 0.12 * len(text))
 
     def _answer(self, emotion, text):
         """表情を出しながら話し、話し終わるまで待つ（顔の登録のやりとりで使う）。"""
