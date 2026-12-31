@@ -3,6 +3,8 @@
 AI に場面ごとに動物を描いてもらうと、毎回ちがう顔になり、何の動物か分からないことが多かった。
 AI には「どの動物・何色・どんな気持ち・どこにいる」だけを決めてもらい、体はここで描く。
 """
+import re
+
 ANIMALS = ("bear", "rabbit", "cat", "dog", "mouse", "pig", "frog", "penguin", "chick", "lion",
            "elephant", "dinosaur", "child")
 MOODS = ("happy", "sad", "surprised", "sleepy", "thinking")
@@ -157,10 +159,89 @@ PLACES = {
 }
 
 
+def _s(t, color, *v, **kw):
+    keys = {"rect": "x y w h", "circle": "x y r", "ellipse": "x y rx ry", "ring": "x y r",
+            "line": "x y x2 y2", "triangle": "x y x2 y2 x3 y3", "arc": "x y rx ry"}[t].split()
+    return dict(zip(keys, v), type=t, color=color, **kw)
+
+
+# お話によく出てくる物（40×40 いっぱいに描く。場面では半分の大きさにする）
+THINGS = {
+    "花": [_s("line", "green", 20, 20, 20, 38, width=3), _s("ellipse", "green", 26, 31, 6, 3)]
+          + [_s("circle", "red", x, y, 5.5) for x, y in ((20, 5), (12, 11), (28, 11), (15, 20), (25, 20))]
+          + [_s("circle", "yellow", 20, 13, 5)],
+    "星": [_s("triangle", "yellow", 20, 1, 12, 20, 28, 20), _s("triangle", "yellow", 1, 14, 39, 14, 20, 27),
+          _s("triangle", "yellow", 8, 37, 14, 18, 28, 25), _s("triangle", "yellow", 32, 37, 26, 18, 12, 25)],
+    "月": [_s("circle", "yellow", 20, 18, 15), _s("circle", "gold", 14, 14, 3), _s("circle", "gold", 25, 22, 4)],
+    "ロケット": [_s("triangle", "orange", 14, 32, 26, 32, 20, 40), _s("triangle", "blue", 12, 20, 12, 34, 3, 34),
+              _s("triangle", "blue", 28, 20, 28, 34, 37, 34), _s("rect", "white", 12, 12, 16, 21),
+              _s("triangle", "red", 11, 12, 20, 0, 28, 12), _s("circle", "skyblue", 20, 19, 4)],
+    "風船": [_s("line", "black", 20, 26, 20, 40), _s("ellipse", "red", 20, 13, 11, 13),
+            _s("triangle", "red", 16, 29, 20, 24, 24, 29), _s("ellipse", "white", 15, 8, 2, 3)],
+    "りんご": [_s("line", "brown", 20, 4, 20, 12, width=3), _s("ellipse", "lightgreen", 27, 6, 5, 3),
+              _s("circle", "red", 14, 21, 11), _s("circle", "red", 26, 21, 11), _s("ellipse", "red", 20, 28, 12, 9),
+              _s("circle", "white", 10, 17, 2)],
+    "コップ": [_s("ring", "gray", 31, 20, 6), _s("ring", "gray", 31, 20, 7), _s("rect", "white", 8, 6, 22, 30),
+              _s("rect", "blue", 10, 14, 18, 20)],
+    "ケーキ": [_s("line", "blue", 20, 6, 20, 14, width=3), _s("circle", "orange", 20, 4, 2.5),
+              _s("rect", "beige", 4, 20, 32, 17), _s("rect", "white", 4, 14, 32, 9), _s("rect", "pink", 4, 28, 32, 3)]
+             + [_s("circle", "red", x, 15, 3) for x in (9, 31)],
+    "ボール": [_s("circle", "white", 20, 21, 16), _s("rect", "red", 5, 18, 31, 7), _s("circle", "blue", 20, 21, 5)],
+    "プレゼント": [_s("rect", "yellow", 4, 14, 32, 24), _s("rect", "red", 17, 14, 6, 24), _s("rect", "red", 4, 22, 32, 5),
+                _s("ellipse", "red", 13, 9, 7, 4), _s("ellipse", "red", 27, 9, 7, 4)],
+    "車": [_s("rect", "red", 9, 10, 20, 12), _s("rect", "skyblue", 12, 13, 6, 7), _s("rect", "skyblue", 21, 13, 6, 7),
+          _s("rect", "red", 2, 20, 36, 12), _s("circle", "black", 11, 33, 5), _s("circle", "black", 29, 33, 5),
+          _s("circle", "gray", 11, 33, 2), _s("circle", "gray", 29, 33, 2)],
+    "船": [_s("line", "brown", 20, 2, 20, 28, width=3), _s("triangle", "white", 22, 3, 22, 24, 37, 24),
+          _s("triangle", "yellow", 17, 8, 17, 24, 5, 24), _s("rect", "red", 6, 28, 28, 9),
+          _s("triangle", "red", 0, 28, 8, 28, 8, 36), _s("triangle", "red", 32, 28, 39, 28, 32, 36)],
+    "クッキー": [_s("circle", "gold", 20, 20, 16)]
+              + [_s("circle", "brown", x, y, 2.5) for x, y in ((13, 13), (25, 11), (20, 21), (11, 25), (28, 26))],
+    "かさ": [_s("line", "brown", 20, 16, 20, 36, width=3), _s("line", "brown", 14, 36, 20, 36, width=3)]
+          + [_s("rect", "red", 20 - w, y, 2 * w, 3) for y, w in ((2, 5), (4, 9), (7, 13), (10, 15), (13, 16), (16, 17))]
+          + [_s("rect", "yellow", 17, 2, 6, 17)],
+    "魚": [_s("triangle", "orange", 24, 20, 38, 9, 38, 31), _s("ellipse", "orange", 16, 20, 14, 10),
+          _s("rect", "white", 15, 11, 4, 18), _s("rect", "black", 7, 16, 4, 4)],
+    "ちょうちょ": [_s("circle", "purple", 11, 13, 9), _s("circle", "purple", 29, 13, 9), _s("circle", "pink", 13, 28, 7),
+                _s("circle", "pink", 27, 28, 7), _s("line", "black", 20, 8, 20, 34, width=3),
+                _s("line", "black", 19, 8, 14, 1), _s("line", "black", 21, 8, 26, 1)],
+    "本": [_s("rect", "blue", 2, 8, 36, 27), _s("rect", "white", 5, 6, 14, 26), _s("rect", "white", 21, 6, 14, 26)]
+         + [_s("rect", "gray", x, y, 9, 2) for x in (7, 24) for y in (12, 18, 24)],
+    "家": [_s("rect", "beige", 6, 18, 28, 20), _s("triangle", "red", 1, 19, 20, 2, 39, 19),
+          _s("rect", "brown", 16, 25, 8, 13), _s("rect", "skyblue", 27, 23, 5, 5)],
+    "木": [_s("rect", "brown", 17, 24, 6, 15), _s("circle", "green", 20, 12, 12), _s("circle", "green", 11, 18, 8),
+          _s("circle", "green", 29, 18, 8)],
+    "ベッド": [_s("rect", "brown", 1, 8, 4, 28), _s("rect", "brown", 35, 18, 4, 18), _s("rect", "white", 5, 20, 30, 6),
+              _s("rect", "red", 5, 26, 30, 5), _s("rect", "red", 16, 20, 19, 11),
+              _s("ellipse", "white", 10, 17, 5, 3)],
+}
+_NAMES = (("おはな", "花"), ("お花", "花"), ("はな", "花"), ("ほし", "星"), ("つき", "月"), ("お月", "月"), ("ふうせん", "風船"),
+          ("リンゴ", "りんご"), ("カップ", "コップ"), ("傘", "かさ"), ("さかな", "魚"), ("蝶", "ちょうちょ"),
+          ("えほん", "本"), ("おうち", "家"), ("自動車", "車"), ("くるま", "車"), ("ふね", "船"), ("ふとん", "ベッド"))
+
+
+def known_thing(name):
+    """「赤い風船」→「風船」。決まった描き方がなければ None。"""
+    name = re.sub(r"(さま|様|さん|ちゃん)$", "", name.strip())
+    for a, b in _NAMES:
+        if name.endswith(a):
+            return b
+    for k in sorted(THINGS, key=len, reverse=True):
+        # 1文字の名前は「赤い車」はよいが「電車」はちがう物
+        if name.endswith(k) and (len(k) > 1 or name == k or "ぁ" <= name[-2] <= "ん"):
+            return k
+    return None
+
+
 def scene(hero, mood, place, thing=()):
     """場面の絵（drawing.Drawing に渡す辞書）。thing: 出てくるもの1つの図形（40×40 いっぱいに描いたもの）。"""
-    bg, back = PLACES.get(place, PLACES["meadow"])
-    things = [_shrink(s) for s in thing if isinstance(s, dict) and not _is_ground(s)]
+    if place not in PLACES:
+        place = "meadow"
+    bg, back = PLACES[place]
+    known = any(thing is t for t in THINGS.values())
+    if thing is THINGS["月"] and place == "night":    # 夜の背景には、もう月がある
+        thing = ()
+    things = [_shrink(s) for s in thing if isinstance(s, dict) and (known or not _is_ground(s))]
     return {"title": "おはなし", "background": bg, "shapes": back + things + hero_shapes(
         hero.get("kind"), hero.get("color"), hero.get("hat"), mood, "left" if things else "center")}
 

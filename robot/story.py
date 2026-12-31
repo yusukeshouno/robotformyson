@@ -1,6 +1,6 @@
 """絵つきのお話：お話を1つ考えて、場面ごとに絵を描きながら読み聞かせる。
 
-お話を考えるのは Mac の Ollama。主人公と背景は決まった描き方（hero.py）で、出てくる物だけ AI が描く。
+お話を考えるのは Mac の Ollama。主人公と背景は決まった描き方（hero.py）で、出てくる物だけ、決まった描き方がなければ AI が描く。
 物の絵に数秒かかるので、
 1枚めを見せて読んでいるあいだに次の絵を考えておき、待ち時間をかくす。
 絵が間に合わない・描けないときは、前の絵のまま先を読む（お話は止めない）。
@@ -13,7 +13,8 @@ import time
 
 from .conversation import _SENTENCE_RE, clean_for_speech, contains_any, is_called, is_unsafe
 from .drawing import Drawing, DrawingShow
-from .hero import ANIMALS, MOODS, PLACES, scene as compose
+from .hero import ANIMALS, MOODS, PLACES, THINGS, known_thing
+from .hero import scene as compose
 from .skills import Skill
 
 SCENES = 4
@@ -43,13 +44,14 @@ PROMPT = """小さな子どもに読み聞かせる、短くて楽しいお話�
 お話のたねになる、子どもの言葉: 「{theme}」（とくに題材がなければ、動物などから自由に）
 {before}
 - 場面はちょうど {n} つ。はじまり → こまったこと・ふしぎなこと → くふうする → うれしいおわり、の順。
-- text は読み上げる文。1場面に2文、1文は25文字くらいまで。ふつうの漢字まじりで、やさしい言葉で。
+- text は読み上げる文。1場面に2文、1文は25文字くらいまで。やさしい言葉で。ひらがなだけにしたり、言葉のあいだを空白で区切ったりせず、ふつうの漢字まじりで書く（例「くまくんは、森で大きなりんごを見つけました。」）。
+- 前の場面とすじが通るように。できごとは1つだけにして、おわりで、こまったことが解決する。書いたら、日本語としておかしくないか見なおす。
 - こわい話・けが・死・だれかを仲間はずれにする話にはしない。
 - 子どもがまねすると危ないこと（火・刃物・高い所や積んだ物にのぼる・水に入る・ひとりで遠くへ行く・知らない人について行くなど）は出さない。
 - 本当にいる人の名前は使わない。
 - hero は主人公。kind は動物の種類（乗りものなど、ほかのものなら other）、look は見た目を日本語で短く、color はからだの色（ふつうの色なら normal）、hat はぼうしの色（なければ none）。
 - mood はその場面の主人公の気持ち、place は場所。
-- thing はその場面に出てくる、絵にすると分かりやすい物1つの名前（例「赤い風船」「りんご」）。主人公は書かない。なければ空の文字。
+- thing はその場面に出てくる、絵にすると分かりやすい物1つの名前を日本語で。できるだけ次から選ぶ: {things}。主人公は書かない。なければ空の文字。
 - title は短く。"""
 NOTE = ("\n\n答えは次の JSON スキーマに合う JSON だけを書いてください。説明や ``` は書かないでください。\n")
 
@@ -106,8 +108,8 @@ class Story(Skill):
             if not self.active:
                 return None
             try:
-                d = self.artist._chat(PROMPT.format(theme=theme, before=before, n=SCENES), SCHEMA,
-                                      num_predict=700, note=NOTE)
+                d = self.artist._chat(PROMPT.format(theme=theme, before=before, n=SCENES, things="・".join(THINGS)), SCHEMA,
+                                      num_predict=700, temperature=0.7, note=NOTE)
                 scenes = [(clean_for_speech(str(s["text"])), s) for s in d["scenes"]][:SCENES]
                 scenes = [s for s in scenes if s[0]]
                 title, hero = clean_for_speech(str(d["title"]))[:30], dict(d["hero"])
@@ -125,6 +127,8 @@ class Story(Skill):
         if hero.get("kind") not in ANIMALS:     # 乗りものなど: 場面をまるごと AI に描いてもらう
             return self.artist.picture(f"お話の一場面「{text}」。主人公は {hero.get('look')}。"
                                        f"主人公を大きく、{thing}もいっしょに。背景はかんたんに。", max_shapes=14)
+        if known_thing(thing):
+            seen[thing] = THINGS[known_thing(thing)]
         if thing and thing not in seen:
             try:
                 d = self.artist.picture(f"{thing}（それだけを1つ、まん中に大きく。背景・地面・ほかの物は描かない）",

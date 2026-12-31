@@ -205,7 +205,7 @@ def test_report_missing_numbers():
 # ---------------------------------------------------------------- お話
 STORY = {"title": "くまのふうせん", "hero": {"kind": "bear", "look": "茶色いくま", "color": "normal", "hat": "red"}, "scenes": [
     {"text": f"くまが{i}歩あるいたよ。風船があったよ。", "mood": "happy",
-     "place": "room", "thing": f"りんご{i}"} for i in range(4)]}
+     "place": "room", "thing": f"ふしぎな箱{i}"} for i in range(4)]}
 
 
 def tell(answers, text="くまのお話聞かせて", during=None):
@@ -252,6 +252,14 @@ def test_story_goes_on_without_pictures():
     rocket = dict(STORY, hero={"kind": "other", "look": "ロケット"})
     _, _, said, pages = tell([rocket])       # 動物でないときは絵なしで読む
     assert len(said) == 9 and pages == [None]
+
+
+def test_known_things():
+    assert hero.known_thing("赤い風船") == "風船" and hero.known_thing("おはな") == "花"
+    assert hero.known_thing("電車") is None and hero.known_thing("") is None
+    for shapes in hero.THINGS.values():
+        d = dr.Drawing({"background": "skyblue", "shapes": shapes})
+        assert len(d.strokes) == len(shapes)
 
 
 def test_every_hero_and_place_can_be_drawn():
