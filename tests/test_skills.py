@@ -191,6 +191,14 @@ def test_weather_answers():
     assert "わからない" in w.answer("", "きのうの天気は？")[1]
 
 
+def test_weather_follow_up():
+    w = make_weather()
+    assert w.direct("じゃあ あさっては？") is None      # 天気の話をしていなければ、ただの会話
+    w.run("", "あしたの天気は？", Talk())
+    assert w.direct("じゃあ あさっては？") == "" and w.direct("土曜日は？") == ""
+    assert w.direct("あさっては遠足だよ") is None
+
+
 def test_weather_without_area_or_net():
     assert "おしえてもらってない" in make_weather(None).answer("", "天気は？")[1]
     w = Weather("東京")

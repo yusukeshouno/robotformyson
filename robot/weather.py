@@ -36,6 +36,8 @@ _ASK = re.compile(r"(天気|てんき|気温|きおん)(は|って|を)?(どう|
                   r"|(雨|あめ|雪|ゆき)(は|が|って)?(ふる|降る|ふります|降ります)(か|かな|の)?[?？]"
                   r"|(傘|かさ)(は|って)?(いる|いります|ひつよう|必要)(か|かな|の)?[?？]")
 _DAYS = "月火水木金土日"
+# 天気に答えたすぐあとの「じゃあ あさっては？」
+_NEXT = re.compile(rf"(じゃあ|じゃ|では|なら)?(今日|きょう|明日|あした|明後日|あさって|しあさって|週末|来週|(来週の)?[{_DAYS}]曜日?)(は|って)?[?？]?")
 
 
 def find_pref(text):
@@ -127,10 +129,14 @@ class Weather(Skill):
     def __init__(self, area=None, timeout=6.0, clock=time.monotonic):
         self.where = parse_area(area)
         self.timeout, self.clock = timeout, clock
+        self._told = -1e9    # 最後に天気を答えた時刻
         self._cache = {}     # 場所 → (時刻, 結果)
 
     def direct(self, text):
-        return "" if _ASK.search(re.sub(r"[\s、。]", "", text)) else None
+        t = re.sub(r"[\s、。]", "", text)
+        if self.clock() - self._told < 60 and _NEXT.fullmatch(t):
+            return ""
+        return "" if _ASK.search(t) else None
 
     def _get(self, query):
         with urllib.request.urlopen(f"{URL}?{query}", timeout=self.timeout) as r:
@@ -149,6 +155,7 @@ class Weather(Skill):
     def run(self, arg, text, conv):
         emotion, answer = self.answer(arg, text)
         conv._answer(emotion, answer)
+        self._told = self.clock()
         return answer
 
     def answer(self, arg, text, weekday=None):
