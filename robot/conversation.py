@@ -67,6 +67,21 @@ SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にい�
 - 食べ物・あそび・どうぶつ・すきなものなど、ふだんの質問には、自分の考えで楽しく答えてください。「おうちの人に聞いてね」は危ないことのときだけにしてください。
 - 本当にわからないことは、わからないと言ってください。"""
 
+# 指示のいちばん最後と、毎回の伝言に付ける（指示の途中に1回書くだけでは、ほとんど守られなかった）
+KANJI_RULE = "返事は「今日は公園に行くの？楽しそう！」のように、ふつうの漢字まじりで、空白で区切らずに書いてください。"
+
+# 書き方の見本の会話。履歴の前に置く。これがないと ひらがなばかりで書き、「おとしもち」のような
+# ない言葉を作ることがある（2026-12-31 の実測で 15回中7回 → 見本と上の決まりで 0回）。
+# 中身はまねされるので、イモの好みや遊びの話にはしない。くり返しを調べる記録にも入れない
+SAMPLES = (
+    (("雨が降ってるね", "[neutral] 本当だ、雨の音が聞こえるね。外に出るなら傘がいるよ。 "
+      "{目:normal 口:smile 眉:none ほっぺ:0 色:sky 動き:sway 小物:none}"),),
+    (("手を洗ってきたよ", "[joy] 早いね！石けんの泡で、指の間まできれいになったかな？ "
+      "{目:happy 口:smile 眉:up ほっぺ:1 色:cyan 動き:bounce 小物:sparkle}"),),
+    (("くつ下が片方ないの", "[confused] それは困ったね。洗濯物の中に、まぎれているかもしれないよ。 "
+      "{目:uneven 口:small_o 眉:worried ほっぺ:0 色:blue 動き:tilt 小物:question}"),),
+)
+
 # この言葉が入っていたら、カメラの画像をいっしょに送る
 LOOK_WORDS = ("見て", "みて", "見える", "みえる", "だれ", "誰",
               "何色", "なにいろ", "持って", "もって")
@@ -80,7 +95,8 @@ MAX_SENTENCES = 3   # 声に出すのは最初の3文まで（長い返事は子
 MAX_CHARS = 100
 
 # ローカルの小さなモデル向けの、最後の安全網（返事にこれが入っていたら言いかえる）
-NG_WORDS = ("死ね", "殺す", "ころす", "自殺", "しね", "セックス", "エロ", "麻薬", "爆弾")
+NG_WORDS = ("死ね", "殺す", "ころす", "自殺", "しね", "セックス", "エロ", "麻薬", "爆弾",
+            "強姦", "ごうかん", "レイプ")
 # NG_WORDS を含むが、ふつうの言葉（「むかしね」「イエロー」など）。先に取りのぞいてから調べる
 NG_OK_WORDS = ("むかしね", "おかしね", "たのしね", "うれしね", "かなしね", "さびしね", "ほしね",
                "はなしね", "わたしね", "あしね", "どうしね", "しねん", "イエロー", "エロン")
@@ -363,6 +379,7 @@ class _BrainBase:
         self.max_turns = max_turns
         self.history = []
         self.last_turn = None     # 最後に話した時刻（time.monotonic）
+        self._sample = random.choice(SAMPLES)
         self._pick = Picker()
         self.variety = None       # variety.Variety（同じ言い方をくり返さないための伝言）/ None
         self.fallback = None  # つながらないときに代わりに答える頭脳（SimpleBrain）
@@ -380,6 +397,7 @@ class _BrainBase:
                 text += "（いまは カメラが つかえないので、見えていません）"
             image_jpeg = None
         if self.last_turn is not None and time.monotonic() - self.last_turn > self.STALE:
+            self._sample = random.choice(SAMPLES)
             self.history = self.history[-4:]   # 時間がたったら、直前の2往復だけ残して新しい話として始める
         self.last_turn = time.monotonic()
         self.last_face = None
@@ -422,12 +440,21 @@ class _BrainBase:
         指示の本文に入れると毎回変わってしまい、Ollama が読みこみずみの指示を使いまわせなくなる。"""
         if not self.variety:
             return text
-        return f"{text}\n\n（いまは{now_text()}）\n{self.variety.hint()}"
+        return f"{text}\n\n（いまは{now_text()}）\n{self.variety.hint()}\n（{KANJI_RULE}）"
 
     def system_prompt(self):
         extra = self.extra_system() if self.extra_system else ""
         base = self.system + ("\n" + expression.PROMPT_HINT if self.face_parts else "")
-        return base + ("\n" + extra if extra else "")
+        return base + ("\n" + extra if extra else "") + "\n- " + KANJI_RULE
+
+    def sample_turns(self):
+        """書き方の見本（会話の始まりに1つ選び、同じ会話のあいだは変えない）。"""
+        out = []
+        for q, a in self._sample:
+            if not self.face_parts:
+                a = _SPEC_RE_ANY.sub("", a).strip()
+            out += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+        return out
 
     def _ask(self, text, image_jpeg, on_sentence=None):
         raise NotImplementedError
@@ -568,7 +595,7 @@ class OllamaBrain(_BrainBase):
             user["images"] = [base64.standard_b64encode(image_jpeg).decode()]
         body = {
             "model": self.model,
-            "messages": [{"role": "system", "content": self.system_prompt()}] + history + [user],
+            "messages": [{"role": "system", "content": self.system_prompt()}] + self.sample_turns() + history + [user],
             # 少しずつ受けとり、1文できたらすぐ話す（全部できるのを待たない）
             "stream": True,
             "keep_alive": KEEP_ALIVE,

@@ -35,3 +35,4 @@ def test_fix_reading():
     from robot.kana import fix_reading
     assert fix_reading("お家で何の絵を描こうか") == "おうちでなんの絵をかこうか"
     assert fix_reading("角が三本、四角い角度") == "つのが三本、四角い角度"
+    assert fix_reading("お腹が空いた。お腹空いた。何色？空の色") == "お腹がすいた。お腹すいた。なにいろ？空の色"
