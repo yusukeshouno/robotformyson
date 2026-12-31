@@ -6,6 +6,7 @@ import pytest
 
 from robot import conversation as cv
 from robot import drawing as dr
+from robot import hero
 from robot.skills import DrawSkill, Skills
 from robot.story import Story
 from robot.timer import Timer, chime, durations, spoken
@@ -86,7 +87,8 @@ def test_chat_is_not_taken_as_skill(text):
 @pytest.mark.parametrize("text, name", [
     ("3分たったら教えて", "timer"), ("5分後に呼んで", "timer"), ("タイマー10分", "timer"),
     ("さんぷん はかって", "timer"), ("あしたの天気は？", "weather"), ("きょうの天気おしえて", "weather"),
-    ("あした雨ふる？", "weather"), ("かさいる？", "weather"), ("くまのお話聞かせて", "story"), ("えほん よんで", "story")])
+    ("あした雨ふる？", "weather"), ("かさいる？", "weather"), ("くまのお話聞かせて", "story"), ("えほん よんで", "story"),
+    ("ねる前に なんかお話して", "story"), ("外さむい？", "weather")])
 def test_direct(text, name):
     assert everything().direct(text)[0] == name
 
@@ -201,8 +203,9 @@ def test_report_missing_numbers():
 
 
 # ---------------------------------------------------------------- お話
-STORY = {"title": "くまのふうせん", "hero": "茶色いくま", "scenes": [
-    {"text": f"くまが{i}歩あるいたよ。風船があったよ。", "picture": "くま"} for i in range(4)]}
+STORY = {"title": "くまのふうせん", "hero": {"kind": "bear", "look": "茶色いくま", "color": "normal", "hat": "red"}, "scenes": [
+    {"text": f"くまが{i}歩あるいたよ。風船があったよ。", "mood": "happy",
+     "place": "room", "thing": f"りんご{i}"} for i in range(4)]}
 
 
 def tell(answers, text="くまのお話聞かせて", during=None):
@@ -244,8 +247,18 @@ def test_story_reads_scenes_with_pictures():
 
 
 def test_story_goes_on_without_pictures():
-    _, _, said, pages = tell([STORY])        # 絵は全部失敗
+    _, _, said, pages = tell([STORY])        # 物の絵は全部失敗: 主人公だけの絵になる
+    assert len(said) == 9 and len(pages) == 5
+    rocket = dict(STORY, hero={"kind": "other", "look": "ロケット"})
+    _, _, said, pages = tell([rocket])       # 動物でないときは絵なしで読む
     assert len(said) == 9 and pages == [None]
+
+
+def test_every_hero_and_place_can_be_drawn():
+    for kind in hero.ANIMALS:
+        for mood, place in zip(hero.MOODS * 2, hero.PLACES):
+            d = dr.Drawing(hero.scene({"kind": kind, "hat": "red"}, mood, place, dr.EXAMPLE["shapes"]))
+            assert d.ok and len(d.strokes) > 8
 
 
 def test_story_failure_and_unsafe():

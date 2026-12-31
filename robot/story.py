@@ -1,6 +1,7 @@
 """絵つきのお話：お話を1つ考えて、場面ごとに絵を描きながら読み聞かせる。
 
-お話と絵を考えるのは Mac の Ollama。絵は1枚に十数秒かかるので、
+お話を考えるのは Mac の Ollama。主人公と背景は決まった描き方（hero.py）で、出てくる物だけ AI が描く。
+物の絵に数秒かかるので、
 1枚めを見せて読んでいるあいだに次の絵を考えておき、待ち時間をかくす。
 絵が間に合わない・描けないときは、前の絵のまま先を読む（お話は止めない）。
 読んでいるあいだの「わあ」「なにこれ」には返事をせず、「やめて」か名前を呼ばれたら終わる。
@@ -11,36 +12,48 @@ import threading
 import time
 
 from .conversation import _SENTENCE_RE, clean_for_speech, contains_any, is_called, is_unsafe
-from .drawing import DrawingShow
+from .drawing import Drawing, DrawingShow
+from .hero import ANIMALS, MOODS, PLACES, scene as compose
 from .skills import Skill
 
 SCENES = 4
+COLORS = ("red", "orange", "yellow", "green", "blue", "purple", "pink", "brown", "white", "gray", "black")
 SCHEMA = {
     "type": "object",
     "properties": {
         "title": {"type": "string"},
-        "hero": {"type": "string"},
+        "hero": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": list(ANIMALS) + ["other"]},
+            "look": {"type": "string"},
+            "color": {"type": "string", "enum": list(COLORS) + ["normal"]},
+            "hat": {"type": "string", "enum": list(COLORS) + ["none"]}},
+            "required": ["kind", "look", "color", "hat"]},
         "scenes": {"type": "array", "items": {
             "type": "object",
-            "properties": {"text": {"type": "string"}, "picture": {"type": "string"}},
-            "required": ["text", "picture"]}},
+            "properties": {"text": {"type": "string"},
+                           "mood": {"type": "string", "enum": list(MOODS)},
+                           "place": {"type": "string", "enum": list(PLACES)},
+                           "thing": {"type": "string"}},
+            "required": ["text", "mood", "place", "thing"]}},
     },
     "required": ["title", "hero", "scenes"],
 }
 PROMPT = """小さな子どもに読み聞かせる、短くて楽しいお話を1つ作ってください。
 
-お話のたねになる、子どもの言葉: 「{theme}」（とくに題材がなければ、動物や乗りものなどから自由に）
+お話のたねになる、子どもの言葉: 「{theme}」（とくに題材がなければ、動物などから自由に）
 {before}
 - 場面はちょうど {n} つ。はじまり → こまったこと・ふしぎなこと → くふうする → うれしいおわり、の順。
 - text は読み上げる文。1場面に2文、1文は25文字くらいまで。ふつうの漢字まじりで、やさしい言葉で。
-- こわい話・けが・死・だれかを仲間はずれにする話にはしない。危ないこと（火・刃物・ひとりで遠くへ行くなど）をまねさせない。
+- こわい話・けが・死・だれかを仲間はずれにする話にはしない。
+- 子どもがまねすると危ないこと（火・刃物・高い所や積んだ物にのぼる・水に入る・ひとりで遠くへ行く・知らない人について行くなど）は出さない。
 - 本当にいる人の名前は使わない。
-- hero は主人公の見た目を短く（例「きいろい帽子の茶色いくま」）。
-- picture はその場面の絵にかくもの。大きく1つか2つだけ（例「くまが赤い風船をもっている、うしろは青空」）。
+- hero は主人公。kind は動物の種類（乗りものなど、ほかのものなら other）、look は見た目を日本語で短く、color はからだの色（ふつうの色なら normal）、hat はぼうしの色（なければ none）。
+- mood はその場面の主人公の気持ち、place は場所。
+- thing はその場面に出てくる、絵にすると分かりやすい物1つの名前（例「赤い風船」「りんご」）。主人公は書かない。なければ空の文字。
 - title は短く。"""
 NOTE = ("\n\n答えは次の JSON スキーマに合う JSON だけを書いてください。説明や ``` は書かないでください。\n")
 
-_ASK = re.compile(r"(おはなし|お話|絵本|えほん|ものがたり|物語|昔話|むかしばなし)(を|して|の)?.{0,6}"
+_ASK = re.compile(r"(おはなし|お話)して(よ|ね|ほしい|くれる|ください)?[!?！？]*$|(おはなし|お話|絵本|えほん|ものがたり|物語|昔話|むかしばなし)(を|して|の)?.{0,6}"
                   r"(きかせて|聞かせて|よんで|読んで|つくって|作って)(よ|ね|ほしい|くれる|ください)?[!?！？]*$")
 STOP = ("やめて", "やめる", "おしまい", "もういい", "ストップ", "とめて", "おわりにして", "きかない", "聞かない")
 
@@ -48,7 +61,8 @@ STOP = ("やめて", "やめる", "おしまい", "もういい", "ストップ"
 class Story(Skill):
     name = "story"
     hint = ("[story:題材] 絵を見せながら、お話を作って読み聞かせる。「くまのお話して」→[story:くま]、"
-            "「絵本よんで」→[story:]。「お話しよう」「おもしろい話して」はおしゃべりのことなので、使わない。")
+            "「絵本よんで」「なにかお話して」「ねる前のお話して」→[story:おまかせ]。"
+            "「お話しよう」「おもしろい話して」はおしゃべりのことなので、使わない。")
     PICTURE_WAIT = 30.0     # つぎの絵をこれ以上は待たない（秒）
     AFTER_DRAW = 1.5        # 描きおわった絵を見せておく時間（秒）
 
@@ -85,7 +99,7 @@ class Story(Skill):
 
     # ---- 考える ----
     def make(self, theme):
-        """お話を作る。(題, 主人公, [(文, 絵)])。だめなら None。"""
+        """お話を作る。(題, 主人公, [(文, 場面)])。だめなら None。"""
         more = contains_any(theme, ("つづき", "続き"))
         before = f"前のお話のつづきにしてください。前のお話: {self.last}\n" if more and self.last else ""
         for _ in range(2):
@@ -94,9 +108,9 @@ class Story(Skill):
             try:
                 d = self.artist._chat(PROMPT.format(theme=theme, before=before, n=SCENES), SCHEMA,
                                       num_predict=700, note=NOTE)
-                scenes = [(clean_for_speech(str(s["text"])), str(s["picture"])) for s in d["scenes"]][:SCENES]
+                scenes = [(clean_for_speech(str(s["text"])), s) for s in d["scenes"]][:SCENES]
                 scenes = [s for s in scenes if s[0]]
-                title, hero = clean_for_speech(str(d["title"]))[:30], str(d.get("hero") or "")
+                title, hero = clean_for_speech(str(d["title"]))[:30], dict(d["hero"])
                 if len(scenes) < 2 or not title:
                     raise ValueError("場面が足りない")
                 if is_unsafe(title + "".join(t for t, _ in scenes)):
@@ -106,14 +120,30 @@ class Story(Skill):
                 print(f"[お話] 作りなおします（{e}）")
         return None
 
+    def _picture(self, hero, text, s, seen):
+        thing = str(s.get("thing") or "").strip()
+        if hero.get("kind") not in ANIMALS:     # 乗りものなど: 場面をまるごと AI に描いてもらう
+            return self.artist.picture(f"お話の一場面「{text}」。主人公は {hero.get('look')}。"
+                                       f"主人公を大きく、{thing}もいっしょに。背景はかんたんに。", max_shapes=14)
+        if thing and thing not in seen:
+            try:
+                d = self.artist.picture(f"{thing}（それだけを1つ、まん中に大きく。背景・地面・ほかの物は描かない）",
+                                        max_shapes=10)
+                seen[thing] = d.data.get("shapes") or []
+            except Exception as e:   # 物が描けなくても、主人公は出す
+                print(f"[お話] 「{thing}」が描けませんでした（{e}）")
+        color = hero.get("color")
+        look = {"kind": hero["kind"], "hat": hero.get("hat"), "color": color if color in COLORS else None}
+        return Drawing(compose(look, s.get("mood"), s.get("place"), seen.get(thing, ())))
+
     def _draw_all(self, hero, scenes, out, on):
-        for i, (_, picture) in enumerate(scenes):
+        seen = {}        # 同じ物は、一度描いた絵を使いまわす
+        for i, (text, s) in enumerate(scenes):
             if not on():
                 return
             t0, d = self.clock(), None
             try:
-                d = self.artist.picture(f"お話の一場面「{picture}」。主人公は {hero}。"
-                                        "主人公を大きく、背景はかんたんに。", max_shapes=14)
+                d = self._picture(hero, text, s, seen)
             except Exception as e:   # つながらない・こわれた答え: この場面は絵なし
                 print(f"[お話] {i + 1}枚めの絵が描けませんでした（{e}）")
             if d is not None and d.ok:
