@@ -50,7 +50,8 @@ def join(trace):
         attach = pos in _ATTACH or sub in _ATTACH_SUB or glue or (sub == "数" and was_num)
         out += word if attach else " " + word
         glue, was_num = pos == "接頭詞", sub == "数"
-    return re.sub(r"\s+", " ", out).strip()
+    out = re.sub(r"\s+", " ", out).strip()
+    return out.replace("な にいろ", "なにいろ").replace("え えっ", "ええっ")   # 辞書が変なところで切る言葉
 
 
 def hiragana(text, jtalk, timeout=3):

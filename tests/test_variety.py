@@ -59,3 +59,17 @@ def test_old_history_is_trimmed_after_a_long_silence():
 def test_now_text():
     import time
     assert cv.now_text(time.strptime("2026-12-30 22:10", "%Y-%m-%d %H:%M")) == "12月30日 水曜日 午後10時ごろ"
+
+
+def test_new_years_eve_is_named():
+    import time
+    t = cv.now_text(time.strptime("2026-12-31 09:00", "%Y-%m-%d %H:%M"))
+    assert "木曜日・大晦日" in t and "明日" in t
+
+
+def test_name_inside_another_word_is_not_a_call():
+    w = cv.wake_variants("イモ")
+    for s in ("おしまいもう片付ける", "あまいもの食べたい", "ちいさいも"):
+        assert not cv.is_called(s, w), s
+    for s in ("イモ、おはよう", "いも、おはよう", "ねえいも", "ねえ、いも", "おはようイモ", "芋"):
+        assert cv.is_called(s, w), s

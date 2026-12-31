@@ -142,6 +142,7 @@ _NOT_CALL_AFTER = re.compile(r"^(の|が|を|に|で|ーと|うと|ート)")
 
 def is_called(text, words):
     """名前で呼ばれたか。名前が「〇〇が」「〇〇の」のように物の名前として出てくるだけなら False。"""
+    raw = unicodedata.normalize("NFKC", text).lower()   # normalize() と1文字ずつ対応する
     t = normalize(text)
     for w in words:
         n = normalize(w)
@@ -150,6 +151,13 @@ def is_called(text, words):
             i = t.find(n, start)
             if i < 0:
                 break
+            # ひらがなの「いも」が言葉の途中にあるだけ（「おしまいもう片付ける」）なら、呼びかけではない
+            inside = (raw[i:i + len(n)] == n and re.match(r"[ぁ-ゖ一-龥]", raw[i - 1:i] or " ")
+                      and not re.search(r"(ねえ|ねぇ|ねー|おい|おーい|やあ|あのね)$", raw[:i])
+                      and re.fullmatch(r"[ぁ-ゖ]+", n))
+            if inside:
+                start = i + 1
+                continue
             if not _NOT_CALL_AFTER.match(t[i + len(n):]):
                 return True
             start = i + 1
@@ -341,11 +349,18 @@ def wants_look(text):
 
 
 # ---------------------------------------------------------------- 考える
+# 日付だけ渡すと、大晦日に「あけましておめでとう」と言うことがあった
+SPECIAL_DAYS = {(12, 24): "・クリスマスイブ", (12, 25): "・クリスマス",
+                (12, 31): "・大晦日。お正月は明日で、まだ「あけましておめでとう」は言わない",
+                (1, 1): "・お正月", (2, 3): "・節分", (3, 3): "・ひな祭り", (5, 5): "・こどもの日", (7, 7): "・七夕"}
+
+
 def now_text(now=None):
     """「12月30日 水曜日 午後10時ごろ」。何時・何曜日・季節の話に答えられるように。"""
     t = now or time.localtime()
     half = "午前" if t.tm_hour < 12 else "午後"
-    return f"{t.tm_mon}月{t.tm_mday}日 {'月火水木金土日'[t.tm_wday]}曜日 {half}{t.tm_hour % 12}時ごろ"
+    day = SPECIAL_DAYS.get((t.tm_mon, t.tm_mday), "")
+    return f"{t.tm_mon}月{t.tm_mday}日 {'月火水木金土日'[t.tm_wday]}曜日{day} {half}{t.tm_hour % 12}時ごろ"
 
 
 class BrainError(Exception):
