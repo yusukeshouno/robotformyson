@@ -583,6 +583,8 @@ def main(argv=None):
                     say("ごめんね、うまく かけなかった。")
                 elif show is None:
                     show, shown_title = DrawingShow(drawing, dots.rows, dots.top), False
+                    if conv:
+                        conv.brain.drawn = (drawing.title, time.monotonic())
                     say("えを かくね。みてて！" if asked else "ねえねえ、えを かくから みてて！")
                     try:
                         drawing.save(ALBUM)
