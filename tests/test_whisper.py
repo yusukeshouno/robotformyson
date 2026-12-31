@@ -283,3 +283,12 @@ def test_server_saves_heard_audio_and_keeps_only_recent(tmp_path):
     assert len(wavs) == 2
     info = json.loads(wavs[-1].with_suffix(".json").read_text(encoding="utf-8"))
     assert info["text"] == "イモ、おはよう" and info["segments"][0]["avg_logprob"] == -0.2
+
+
+def test_warm_sends_a_loud_enough_tone_and_does_not_mark_down():
+    from robot import conversation as cv
+    now = [100.0]
+    w = cv.WhisperClient("http://127.0.0.1:9", clock=lambda: now[0])
+    assert w.warm() is False and w.down_until == 0.0   # つながらなくても、耳は止めない
+    tone = w._wav((b"\x00\x10") * 10, 16000)
+    assert tone[:4] == b"RIFF"

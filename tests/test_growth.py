@@ -116,12 +116,12 @@ def test_greets_by_name_when_friends(g, clock):
 
 def test_prompt_hint_changes_with_level(g, clock):
     g.switch_person("p1", "ゆうと")
-    assert "会ったばかり" in g.prompt_hint()
+    assert "仲良くなりはじめた" in g.prompt_hint()
     play_one_day(g, clock)
     clock.days(1)
     g.current.update(points=600, level=4)
     hint = g.prompt_hint()
-    assert "しんゆう" in hint and "ゆうと" in hint and "きのう" in hint
+    assert "親友" in hint and "ゆうと" in hint and "きのう" in hint
 
 
 def test_saves_only_counts(g, clock, tmp_path):
@@ -155,9 +155,9 @@ def test_brain_gets_hint():
     brain = cv.ClaudeBrain.__new__(cv.ClaudeBrain)
     cv._BrainBase.__init__(brain, "ピコ", 10)
     brain.face_parts = False
-    assert brain.system_prompt() == brain.system
+    rule = "\n- " + cv.KANJI_RULE        # 漢字まじりの決まりは、いつもいちばん最後
     brain.extra_system = lambda: "- テスト"
-    assert brain.system_prompt().endswith("\n- テスト")
+    assert brain.system_prompt() == brain.system + "\n- テスト" + rule
 
 
 def test_switch_greeting_can_be_left_to_face_greeter(tmp_path):

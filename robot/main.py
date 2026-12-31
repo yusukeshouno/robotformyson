@@ -183,7 +183,7 @@ def start_conversation(args, tracker, last_face, growth=None, faces=None, memory
         whisper = args.whisper_url or os.environ.get("ROBOT_WHISPER_URL")
         ears = cv.Ears(args.vosk_model or cv.DEFAULT_VOSK, device=mic,
                        gate=cv.MicGate(audio.echo_tail),
-                       transcriber=cv.WhisperClient(whisper) if whisper else None)
+                       transcriber=cv.WhisperClient(whisper).keep_warm() if whisper else None)
         if not args.no_vad:  # 話しはじめ・終わりは Silero VAD で（小さな声に強い）
             from .vad import Segmenter
             ears.segmenter = Segmenter.create(ears.rate)
@@ -526,6 +526,8 @@ def main(argv=None):
                     say("ごめんね、うまく かけなかった。")
                 elif show is None:
                     show, shown_title = DrawingShow(drawing, dots.rows, dots.top), False
+                    if conv:
+                        conv.brain.drawn = (drawing.title, time.monotonic())
                     say("えを かくね。みてて！" if asked else "ねえねえ、えを かくから みてて！")
                     try:
                         drawing.save(ALBUM)

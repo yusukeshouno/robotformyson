@@ -39,8 +39,8 @@ def test_is_unsafe_has_no_false_positives():
     assert not cv.is_unsafe("きいろは えいごで イエロー だよ")
 
 
-def test_shorten_keeps_first_two_sentences():
-    assert cv.shorten("いち。に！さん。") == "いち。に！"
+def test_shorten_keeps_first_three_sentences():
+    assert cv.shorten("いち。に！さん。し。") == "いち。に！さん。"
     long = "あ" * 200
     assert len(cv.shorten(long)) <= cv.MAX_CHARS + 1
 
@@ -74,6 +74,7 @@ def test_simple_brain_notice_then_aizuchi():
 class FakeOllama:
     def __init__(self, reply="[joy] こんにちは！", caps=("completion", "vision")):
         self.reply, self.caps, self.requests = reply, list(caps), []
+        self.replies = []   # 順番に返す返事（なくなったら reply）
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -100,7 +101,7 @@ class FakeOllama:
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson")
                     self.end_headers()
-                    r = outer.reply
+                    r = outer.replies.pop(0) if outer.replies else outer.reply
                     for i in range(0, len(r), 3):
                         part = {"message": {"role": "assistant", "content": r[i:i + 3]}, "done": False}
                         self.wfile.write(json.dumps(part).encode() + b"\n")
@@ -167,7 +168,7 @@ def test_ollama_long_reply_is_shortened():
     srv = FakeOllama(reply="[joy] いち。に。さん。し。")
     try:
         brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
-        assert brain.reply("ねえ") == ("joy", "いち。に。")
+        assert brain.reply("ねえ") == ("joy", "いち。に。さん。")
     finally:
         srv.close()
 
@@ -463,10 +464,10 @@ def _stream_all(text, step=2, **kw):
 
 
 def test_sentence_stream_gives_sentences_one_by_one():
-    st, got = _stream_all("[excited] {目:star 口:laugh} すごい！ きょうりゅう だいすき！ もっと おしえて。")
+    st, got = _stream_all("[excited] {目:star 口:laugh} すごい！ きょうりゅう だいすき！ もっと おしえて。 おわり。")
     assert st.emotion == "excited" and st.spec == {"eyes": "star", "mouth": "laugh"}
-    assert [g.strip() for g in got] == ["すごい！", "きょうりゅう だいすき！"]   # 2文まで
-    assert st.done and st.text == "すごい！ きょうりゅう だいすき！"
+    assert [g.strip() for g in got] == ["すごい！", "きょうりゅう だいすき！", "もっと おしえて。"]   # 3文まで
+    assert st.done and st.text == "すごい！ きょうりゅう だいすき！ もっと おしえて。"
 
 
 def test_sentence_stream_waits_for_face_parts_and_next_char():
@@ -495,13 +496,13 @@ def test_sentence_stream_stops_unsafe():
 
 
 def test_ollama_streams_sentences():
-    srv = FakeOllama(reply="[joy] {目:happy 口:smile} やあ！ あそぼう。 もう一回。")
+    srv = FakeOllama(reply="[joy] {目:happy 口:smile} やあ！ あそぼう。 もう一回。 ばいばい。")
     try:
         brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
         got = []
         emotion, answer = brain.reply("ねえ", on_sentence=lambda e, spec, t: got.append((e, t.strip())))
-        assert got == [("joy", "やあ！"), ("joy", "あそぼう。")]
-        assert (emotion, answer) == ("joy", "やあ！ あそぼう。") and brain.streamed
+        assert got == [("joy", "やあ！"), ("joy", "あそぼう。"), ("joy", "もう一回。")]
+        assert (emotion, answer) == ("joy", "やあ！ あそぼう。 もう一回。") and brain.streamed
         assert brain.last_face == {"eyes": "happy", "mouth": "smile"}
         body = srv.requests[-1][1]
         assert body["stream"] is True and body["keep_alive"] == cv.KEEP_ALIVE
@@ -573,9 +574,9 @@ def test_capture_with_external_recorder():
 def test_sentence_stream_face_parts_after_sentences():
     st = cv.SentenceStream()
     got = []
-    for ch in ["[joy] ", "やあ！", " あそぼう。", " {目:happy", " 口:smile}"]:
+    for ch in ["[joy] ", "やあ！", " あそぼう。", " いこう。", " {目:happy", " 口:smile}"]:
         got += st.feed(ch)
-    assert [g.strip() for g in got] == ["やあ！", "あそぼう。"]
+    assert [g.strip() for g in got] == ["やあ！", "あそぼう。", "いこう。"]
     assert st.done and st.spec == {"eyes": "happy", "mouth": "smile"} and st.spec_late
     assert st.finished
 
@@ -590,7 +591,7 @@ def test_ollama_late_face_parts_reach_conversation(monkeypatch):
         assert conv.handle("あそぼう") == ("joy", "うん！ いいよ。")
         assert voice.said == ["うん！", "いいよ。"]
         assert "compose" in [e for e, _ in conv.poll()]
-        assert brain.history[-1]["content"].startswith("[joy] うん！ いいよ。 {")
+        assert brain.history[-1]["content"].endswith("[joy] うん！ いいよ。")
     finally:
         srv.close()
 
@@ -633,3 +634,65 @@ def test_waits_longer_after_asking_a_question(monkeypatch):
 def test_wants_look_needs_this_with_a_question():
     assert cv.wants_look("これ なに？") and cv.wants_look("それ だれ") and cv.wants_look("これみて")
     assert not cv.wants_look("イモは足元からどうしてそれが分かったの")
+
+
+def test_empty_reply_is_retried_with_shorter_history():
+    srv = FakeOllama(reply="[joy] {目:happy 口:smile} きょうは いいてんき！")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        for i in range(4):
+            brain.reply(f"その{i}")
+        srv.requests.clear()
+        srv.replies = [" " * 300, "[joy] かんがえなおしたよ。"]
+        got = []
+        assert brain.reply("ねえ", on_sentence=lambda e, sp, t: got.append(t)) == ("joy", "かんがえなおしたよ。")
+        assert [t for t in got if t] == ["かんがえなおしたよ。"]
+        sizes = [len(b["messages"]) for p, b in srv.requests if p == "/api/chat"]
+        assert sizes == [12, 8]                        # 指示 + 見本 + 履歴 + 今回
+        assert not any("{" in m["content"] for m in brain.history)   # 顔の部品は残さない
+    finally:
+        srv.close()
+
+
+def test_filler_is_varied_and_never_kept_in_history():
+    srv = FakeOllama(reply=" ")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        got = [brain.reply("ねえ") for _ in range(6)]
+        assert all(e == "confused" and a in brain.EMPTY for e, a in got)
+        assert all(a != b for a, b in zip(got, got[1:]))
+        assert brain.history == []
+    finally:
+        srv.close()
+
+
+def test_gemma4_text_goes_raw_and_images_go_to_chat():
+    srv = FakeOllama(reply="joy] 歯が大きいからだよ。")
+    try:
+        brain = cv.make_brain("ollama", "gemma4:12b", ollama_url=srv.url)
+        assert brain.reply("なんで強いの？") == ("joy", "歯が大きいからだよ。")
+        path, body = srv.requests[-1]
+        assert path == "/api/generate" and body["raw"] and body["prompt"].endswith("<channel|>[")
+        assert "messages" not in body
+        srv.reply = "[joy] りんごだね。"
+        assert brain.reply("これなに？", b"jpeg") == ("joy", "りんごだね。")
+        assert srv.requests[-1][0] == "/api/chat" and srv.requests[-1][1]["messages"][-1]["images"]
+    finally:
+        srv.close()
+
+
+def test_kanji_sample_is_sent_but_never_kept():
+    srv = FakeOllama(reply="[joy] 今日は晴れだね。")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        brain.reply("おはよう")
+        msgs = srv.requests[-1][1]["messages"]
+        assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+        assert msgs[1]["content"] in [q for smp in cv.SAMPLES for q, _ in smp]
+        assert cv.KANJI_RULE in msgs[0]["content"] and cv.KANJI_RULE in msgs[-1]["content"]
+        assert [m["content"] for m in brain.history] == ["おはよう", "[joy] 今日は晴れだね。"]
+        assert list(brain.variety.answers) == ["今日は晴れだね。"]
+        brain.face_parts = False
+        assert "{" not in brain.sample_turns()[1]["content"]
+    finally:
+        srv.close()

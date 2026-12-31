@@ -36,7 +36,7 @@ def test_compose_values():
     assert p["motion"] is None and p["fx"] == ("sweat",)
 
 
-def test_brain_strips_spec_and_keeps_it(monkeypatch):
+def test_brain_strips_spec_from_answer_and_history(monkeypatch):
     from robot import conversation as cv
     brain = cv.ClaudeBrain.__new__(cv.ClaudeBrain)
     cv._BrainBase.__init__(brain, "イモ", 10)
@@ -44,7 +44,7 @@ def test_brain_strips_spec_and_keeps_it(monkeypatch):
     emo, answer = brain.reply("できた")
     assert (emo, answer) == ("joy", "やったね！")
     assert brain.last_face == {"eyes": "happy", "mouth": "grin"}
-    assert "{目:happy 口:grin}" in brain.history[-1]["content"]
+    assert brain.history[-1]["content"] == "[joy] やったね！"   # 顔の部品は履歴に残さない
     assert "部品" in brain.system_prompt()
 
 

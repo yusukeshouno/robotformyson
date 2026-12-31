@@ -93,7 +93,7 @@ PROMPT_HINT = """- 返事の文を言い終えたら、いちばん最後に、�
   色: blue cyan sky pink yellow orange green purple red white
   動き: none bounce jump shake droop sway tilt giggle fidget breathe
   小物: none hearts sparkle tear question exclaim zzz note sweat orbit
-  例: [excited] すごい！ きょうりゅう だいすき！ {目:star 口:laugh 眉:up ほっぺ:1 色:yellow 動き:bounce 小物:sparkle}
+  例: [excited] すごい！恐竜、大好き！ {目:star 口:laugh 眉:up ほっぺ:1 色:yellow 動き:bounce 小物:sparkle}
   例: [confused] あれれ、どっちかな？ {目:uneven 口:pout 眉:uneven ほっぺ:0 色:purple 動き:tilt 小物:sweat}"""
 
 
