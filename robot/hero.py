@@ -76,7 +76,7 @@ def hero_shapes(kind, color=None, hat=None, mood="happy", side="center"):
         add("ellipse", "black", x=x, y=hy - 5, rx=8.5, ry=3.5)
     if kind == "dog":                                  # たれ耳
         for s in (-1, 1):
-            add("ellipse", "brown", x=x + s * 8.5, y=hy, rx=2, ry=5)
+            add("ellipse", "beige" if c == "brown" else "brown", x=x + s * 8.5, y=hy, rx=2, ry=5)
     if kind == "penguin":
         for s in (-1, 1):
             add("ellipse", light, x=x + s * 3, y=hy + 1.5, rx=4, ry=5)
@@ -151,6 +151,14 @@ PLACES = {
     "sky": ("skyblue", [dict(type="ellipse", color="white", x=8, y=7, rx=6, ry=3),
                         dict(type="ellipse", color="white", x=32, y=11, rx=6, ry=3),
                         dict(type="ellipse", color="white", x=20, y=37, rx=22, ry=5)]),
+    "rain": ("gray", [dict(type="ellipse", color="white", x=8, y=4, rx=8, ry=3),
+                      dict(type="ellipse", color="white", x=30, y=5, rx=9, ry=3)]
+             + [dict(type="line", color="blue", x=x, y=y, x2=x - 1, y2=y + 3)
+                for x, y in ((3, 10), (12, 13), (20, 9), (28, 12), (37, 10), (7, 21), (24, 22), (34, 20))]
+             + [dict(type="rect", color="green", x=0, y=31, w=40, h=9)]),
+    "rainbow": ("skyblue", [dict(type="circle", color=c, x=20, y=30, r=r) for c, r in (
+        ("red", 28), ("orange", 26), ("yellow", 24), ("green", 22), ("blue", 20), ("purple", 18), ("skyblue", 16))]
+        + [dict(type="rect", color="lightgreen", x=0, y=31, w=40, h=9)]),
     "town": ("skyblue", [dict(type="rect", color="orange", x=1, y=14, w=10, h=18),
                          dict(type="rect", color="yellow", x=4, y=18, w=3, h=3),
                          dict(type="rect", color="purple", x=29, y=9, w=10, h=23),
