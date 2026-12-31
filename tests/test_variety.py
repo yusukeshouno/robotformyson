@@ -71,5 +71,5 @@ def test_name_inside_another_word_is_not_a_call():
     w = cv.wake_variants("イモ")
     for s in ("おしまいもう片付ける", "あまいもの食べたい", "ちいさいも"):
         assert not cv.is_called(s, w), s
-    for s in ("イモ、おはよう", "いも、おはよう", "ねえいも", "ねえ、いも", "おはようイモ", "芋"):
+    for s in ("イモ、おはよう", "いも、おはよう", "ねえいも", "ねえ、いも", "おはようイモ", "おはよういも", "おやすみいも", "芋"):
         assert cv.is_called(s, w), s

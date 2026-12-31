@@ -153,7 +153,7 @@ def is_called(text, words):
                 break
             # ひらがなの「いも」が言葉の途中にあるだけ（「おしまいもう片付ける」）なら、呼びかけではない
             inside = (raw[i:i + len(n)] == n and re.match(r"[ぁ-ゖ一-龥]", raw[i - 1:i] or " ")
-                      and not re.search(r"(ねえ|ねぇ|ねー|おい|おーい|やあ|あのね)$", raw[:i])
+                      and not re.search(r"(ねえ|ねぇ|ねー|おい|おーい|やあ|あのね|おはよう|おやすみ|ただいま|こんにちは|こんばんは|ありがとう|ばいばい|またね)$", raw[:i])
                       and re.fullmatch(r"[ぁ-ゖ]+", n))
             if inside:
                 start = i + 1
