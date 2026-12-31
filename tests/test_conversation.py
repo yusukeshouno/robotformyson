@@ -648,7 +648,7 @@ def test_empty_reply_is_retried_with_shorter_history():
         assert brain.reply("ねえ", on_sentence=lambda e, sp, t: got.append(t)) == ("joy", "かんがえなおしたよ。")
         assert [t for t in got if t] == ["かんがえなおしたよ。"]
         sizes = [len(b["messages"]) for p, b in srv.requests if p == "/api/chat"]
-        assert sizes == [10, 6]                        # 指示 + 履歴 + 今回
+        assert sizes == [12, 8]                        # 指示 + 見本 + 履歴 + 今回
         assert not any("{" in m["content"] for m in brain.history)   # 顔の部品は残さない
     finally:
         srv.close()
@@ -677,5 +677,22 @@ def test_gemma4_text_goes_raw_and_images_go_to_chat():
         srv.reply = "[joy] りんごだね。"
         assert brain.reply("これなに？", b"jpeg") == ("joy", "りんごだね。")
         assert srv.requests[-1][0] == "/api/chat" and srv.requests[-1][1]["messages"][-1]["images"]
+    finally:
+        srv.close()
+
+
+def test_kanji_sample_is_sent_but_never_kept():
+    srv = FakeOllama(reply="[joy] 今日は晴れだね。")
+    try:
+        brain = cv.make_brain("ollama", "m", ollama_url=srv.url)
+        brain.reply("おはよう")
+        msgs = srv.requests[-1][1]["messages"]
+        assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+        assert msgs[1]["content"] in [q for smp in cv.SAMPLES for q, _ in smp]
+        assert cv.KANJI_RULE in msgs[0]["content"] and cv.KANJI_RULE in msgs[-1]["content"]
+        assert [m["content"] for m in brain.history] == ["おはよう", "[joy] 今日は晴れだね。"]
+        assert list(brain.variety.answers) == ["今日は晴れだね。"]
+        brain.face_parts = False
+        assert "{" not in brain.sample_turns()[1]["content"]
     finally:
         srv.close()

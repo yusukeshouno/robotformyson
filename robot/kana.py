@@ -19,6 +19,8 @@ _READINGS = (
     (re.compile(r"(?<![一-龥])角(?![一-龥])"), "つの"),   # トリケラトプスの角。「四角」「角度」はそのまま
     (re.compile(r"お家"), "おうち"),
     (re.compile(r"何の"), "なんの"),
+    (re.compile(r"何色"), "なにいろ"),
+    (re.compile(r"お腹(が|は|も)?[空す](?=[いかきくけっ])"), r"お腹\1す"),
     (re.compile(r"(?<![一-龥])描(?=[かきくけこい])"), "か"),
 )
 
@@ -48,7 +50,8 @@ def join(trace):
         attach = pos in _ATTACH or sub in _ATTACH_SUB or glue or (sub == "数" and was_num)
         out += word if attach else " " + word
         glue, was_num = pos == "接頭詞", sub == "数"
-    return re.sub(r"\s+", " ", out).strip()
+    out = re.sub(r"\s+", " ", out).strip()
+    return out.replace("な にいろ", "なにいろ").replace("え えっ", "ええっ")   # 辞書が変なところで切る言葉
 
 
 def hiragana(text, jtalk, timeout=3):

@@ -67,6 +67,21 @@ SYSTEM_PROMPT = """あなたは「{name}」という名前の、机の上にい�
 - 食べ物・あそび・どうぶつ・すきなものなど、ふだんの質問には、自分の考えで楽しく答えてください。「おうちの人に聞いてね」は危ないことのときだけにしてください。
 - 本当にわからないことは、わからないと言ってください。"""
 
+# 指示のいちばん最後と、毎回の伝言に付ける（指示の途中に1回書くだけでは、ほとんど守られなかった）
+KANJI_RULE = "返事は「今日は公園に行くの？楽しそう！」のように、ふつうの漢字まじりで、空白で区切らずに書いてください。"
+
+# 書き方の見本の会話。履歴の前に置く。これがないと ひらがなばかりで書き、「おとしもち」のような
+# ない言葉を作ることがある（2026-12-31 の実測で 15回中7回 → 見本と上の決まりで 0回）。
+# 中身はまねされるので、イモの好みや遊びの話にはしない。くり返しを調べる記録にも入れない
+SAMPLES = (
+    (("雨が降ってるね", "[neutral] 本当だ、雨の音が聞こえるね。外に出るなら傘がいるよ。 "
+      "{目:normal 口:smile 眉:none ほっぺ:0 色:sky 動き:sway 小物:none}"),),
+    (("手を洗ってきたよ", "[joy] 早いね！石けんの泡で、指の間まできれいになったかな？ "
+      "{目:happy 口:smile 眉:up ほっぺ:1 色:cyan 動き:bounce 小物:sparkle}"),),
+    (("くつ下が片方ないの", "[confused] それは困ったね。洗濯物の中に、まぎれているかもしれないよ。 "
+      "{目:uneven 口:small_o 眉:worried ほっぺ:0 色:blue 動き:tilt 小物:question}"),),
+)
+
 # この言葉が入っていたら、カメラの画像をいっしょに送る
 LOOK_WORDS = ("見て", "みて", "見える", "みえる", "だれ", "誰",
               "何色", "なにいろ", "持って", "もって")
@@ -80,7 +95,8 @@ MAX_SENTENCES = 3   # 声に出すのは最初の3文まで（長い返事は子
 MAX_CHARS = 100
 
 # ローカルの小さなモデル向けの、最後の安全網（返事にこれが入っていたら言いかえる）
-NG_WORDS = ("死ね", "殺す", "ころす", "自殺", "しね", "セックス", "エロ", "麻薬", "爆弾")
+NG_WORDS = ("死ね", "殺す", "ころす", "自殺", "しね", "セックス", "エロ", "麻薬", "爆弾",
+            "強姦", "ごうかん", "レイプ")
 # NG_WORDS を含むが、ふつうの言葉（「むかしね」「イエロー」など）。先に取りのぞいてから調べる
 NG_OK_WORDS = ("むかしね", "おかしね", "たのしね", "うれしね", "かなしね", "さびしね", "ほしね",
                "はなしね", "わたしね", "あしね", "どうしね", "しねん", "イエロー", "エロン")
@@ -126,6 +142,7 @@ _NOT_CALL_AFTER = re.compile(r"^(の|が|を|に|で|ーと|うと|ート)")
 
 def is_called(text, words):
     """名前で呼ばれたか。名前が「〇〇が」「〇〇の」のように物の名前として出てくるだけなら False。"""
+    raw = unicodedata.normalize("NFKC", text).lower()   # normalize() と1文字ずつ対応する
     t = normalize(text)
     for w in words:
         n = normalize(w)
@@ -134,6 +151,13 @@ def is_called(text, words):
             i = t.find(n, start)
             if i < 0:
                 break
+            # ひらがなの「いも」が言葉の途中にあるだけ（「おしまいもう片付ける」）なら、呼びかけではない
+            inside = (raw[i:i + len(n)] == n and re.match(r"[ぁ-ゖ一-龥]", raw[i - 1:i] or " ")
+                      and not re.search(r"(ねえ|ねぇ|ねー|おい|おーい|やあ|あのね|おはよう|おやすみ|ただいま|こんにちは|こんばんは|ありがとう|ばいばい|またね)$", raw[:i])
+                      and re.fullmatch(r"[ぁ-ゖ]+", n))
+            if inside:
+                start = i + 1
+                continue
             if not _NOT_CALL_AFTER.match(t[i + len(n):]):
                 return True
             start = i + 1
@@ -337,11 +361,18 @@ def wants_look(text):
 
 
 # ---------------------------------------------------------------- 考える
+# 日付だけ渡すと、大晦日に「あけましておめでとう」と言うことがあった
+SPECIAL_DAYS = {(12, 24): "・クリスマスイブ", (12, 25): "・クリスマス",
+                (12, 31): "・大晦日。お正月は明日で、まだ「あけましておめでとう」は言わない",
+                (1, 1): "・お正月", (2, 3): "・節分", (3, 3): "・ひな祭り", (5, 5): "・こどもの日", (7, 7): "・七夕"}
+
+
 def now_text(now=None):
     """「12月30日 水曜日 午後10時ごろ」。何時・何曜日・季節の話に答えられるように。"""
     t = now or time.localtime()
     half = "午前" if t.tm_hour < 12 else "午後"
-    return f"{t.tm_mon}月{t.tm_mday}日 {'月火水木金土日'[t.tm_wday]}曜日 {half}{t.tm_hour % 12}時ごろ"
+    day = SPECIAL_DAYS.get((t.tm_mon, t.tm_mday), "")
+    return f"{t.tm_mon}月{t.tm_mday}日 {'月火水木金土日'[t.tm_wday]}曜日{day} {half}{t.tm_hour % 12}時ごろ"
 
 
 class BrainError(Exception):
@@ -375,6 +406,7 @@ class _BrainBase:
         self.max_turns = max_turns
         self.history = []
         self.last_turn = None     # 最後に話した時刻（time.monotonic）
+        self._sample = random.choice(SAMPLES)
         self._pick = Picker()
         self.variety = None       # variety.Variety（同じ言い方をくり返さないための伝言）/ None
         self.fallback = None  # つながらないときに代わりに答える頭脳（SimpleBrain）
@@ -394,6 +426,7 @@ class _BrainBase:
                 text += "（いまは カメラが つかえないので、見えていません）"
             image_jpeg = None
         if self.last_turn is not None and time.monotonic() - self.last_turn > self.STALE:
+            self._sample = random.choice(SAMPLES)
             self.history = self.history[-4:]   # 時間がたったら、直前の2往復だけ残して新しい話として始める
         self.last_turn = time.monotonic()
         self.last_face = self.last_skill = None
@@ -436,6 +469,7 @@ class _BrainBase:
     def remember(self, text, name, arg, spoken):
         """機能を使ったことを履歴に残す。タグも残す: 文だけだと、次からタグを書かずに
         「はかるね」と言うだけになりやすい（モデルは履歴の自分をまねするため）。"""
+        spoken = re.sub(r"[ 　]", "", spoken)   # 空白で区切った文が履歴に並ぶと、返事もまねして くずれやすい
         self.last_turn = time.monotonic()
         self.history += [{"role": "user", "content": text},
                          {"role": "assistant", "content": f"[{name}:{arg}] {spoken}".strip()}]
@@ -447,14 +481,23 @@ class _BrainBase:
         指示の本文に入れると毎回変わってしまい、Ollama が読みこみずみの指示を使いまわせなくなる。"""
         if not self.variety:
             return text
-        return f"{text}\n\n（いまは{now_text()}）\n{self.variety.hint()}"
+        return f"{text}\n\n（いまは{now_text()}）\n{self.variety.hint()}\n（{KANJI_RULE}）"
 
     def system_prompt(self):
         extra = self.extra_system() if self.extra_system else ""
         base = self.system + ("\n" + expression.PROMPT_HINT if self.face_parts else "")
         if self.skills:
             base += "\n" + self.skills.prompt()
-        return base + ("\n" + extra if extra else "")
+        return base + ("\n" + extra if extra else "") + "\n- " + KANJI_RULE
+
+    def sample_turns(self):
+        """書き方の見本（会話の始まりに1つ選び、同じ会話のあいだは変えない）。"""
+        out = []
+        for q, a in self._sample:
+            if not self.face_parts:
+                a = _SPEC_RE_ANY.sub("", a).strip()
+            out += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+        return out
 
     def _ask(self, text, image_jpeg, on_sentence=None):
         raise NotImplementedError
@@ -600,7 +643,7 @@ class OllamaBrain(_BrainBase):
             user["images"] = [base64.standard_b64encode(image_jpeg).decode()]
         body = {
             "model": self.model,
-            "messages": [{"role": "system", "content": self.system_prompt()}] + history + [user],
+            "messages": [{"role": "system", "content": self.system_prompt()}] + self.sample_turns() + history + [user],
             # 少しずつ受けとり、1文できたらすぐ話す（全部できるのを待たない）
             "stream": True,
             "keep_alive": KEEP_ALIVE,

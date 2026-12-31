@@ -63,7 +63,7 @@ def test_brain_picks_skill_and_remembers_tag(ollama):  # noqa: F811
     conv.handle("ごはんまで ちょっとまってて、ごふんくらい")
     assert conv.skills.get("timer").active
     assert conv.skills.get("timer").length == 300
-    assert brain.history[-1]["content"].startswith("[timer:5分] 5分 はかるね")
+    assert brain.history[-1]["content"].startswith("[timer:5分] 5分はかるね")
     assert "[timer:長さ]" in ollama.requests[-1][1]["messages"][0]["content"]
     ollama.reply = "[joy] たのしいね！"      # つぎは、ふつうの返事
     assert conv.handle("たのしいね") == ("joy", "たのしいね！")
