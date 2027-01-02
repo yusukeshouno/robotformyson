@@ -1,0 +1,15 @@
+[Unit]
+Description=イモ: Mac mini に届かないとき Wi-Fi をつなぎ直す
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Environment=MAC_HOST=Mac-mini.local
+Environment=LANG=C.UTF-8
+ExecStart=/usr/local/sbin/imo-wifi-watch.sh
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

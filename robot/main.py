@@ -122,6 +122,10 @@ def parse_args(argv=None):
                     help="お絵かき（ときどきドット絵を描いて見せる）をしない")
     ap.add_argument("--draw-every", type=float, default=30.0,
                     help="自分からお絵かきするおおよその間隔（分）。0 で頼まれたときだけ")
+    ap.add_argument("--no-skills", action="store_true",
+                    help="タイマー・天気・絵つきのお話を使わない")
+    ap.add_argument("--weather-area", default=None,
+                    help="天気を調べる場所。都道府県名（東京 など）か 緯度,経度。ROBOT_WEATHER_AREA でも可")
     ap.add_argument("--no-face-parts", action="store_true",
                     help="AI に顔の部品を選んでもらわない（決まった表情だけにする）")
     ap.add_argument("--no-caption", action="store_true",
@@ -226,6 +230,28 @@ def start_drawing(args, conv):
     every = f"{args.draw_every:.0f}分くらいごと" if args.draw_every > 0 else "頼まれたときだけ"
     print(f"お絵かき: {every}（絵は {ALBUM} に保存）")
     return artist
+
+
+def start_skills(args, conv, drawing):
+    """会話の中から選んで使える機能。新しい機能は、ここに足す（作り方は skills.py）。"""
+    if not conv or args.no_skills:
+        return None
+    from .skills import DrawSkill, Skills
+    from .timer import Timer
+    from .weather import Weather
+    area = args.weather_area or os.environ.get("ROBOT_WEATHER_AREA")
+    items = [Timer(), Weather(area)]
+    if area and not items[1].where:
+        print(f"天気: 地域「{area}」が分かりません（都道府県名か 緯度,経度 で入れてください）")
+    if drawing:     # 絵とお話は Ollama がいるときだけ
+        from .drawing import Artist
+        from .story import Story
+        items += [DrawSkill(), Story(Artist(drawing.url, drawing.model))]
+    conv.skills = Skills(items)
+    if hasattr(conv.brain, "skills"):
+        conv.brain.skills = conv.skills
+    print(f"できること: {'・'.join(conv.skills.items)}（天気の地域: {area or 'まだ入っていません'}）")
+    return conv.skills
 
 
 def last_topic(conv):
@@ -359,6 +385,13 @@ def main(argv=None):
     if artist:
         from .drawing import Doodler, DrawingShow
         doodler = Doodler(artist, args.draw_every)
+    skills = start_skills(args, conv, artist)
+    timer = skills.get("timer") if skills else None
+    story = skills.get("story") if skills else None
+    badge = None
+    if timer:
+        from .timer import TimerBadge, chime
+        badge = TimerBadge(cw)
     last_heard = time.monotonic()
     if conv:
         conv.is_sleeping = lambda: engine.sleeping  # 眠っているあいだは「イモ」と呼ばれたときだけ返事
@@ -498,6 +531,8 @@ def main(argv=None):
                     caption.clear()  # 返事を考えはじめた: 前の返事の字幕で、考えている顔（上の …）が隠れないように
                 if emo == "heard":
                     last_heard = now
+                    if timer:
+                        timer.heard()
                     if show:  # 話しかけられたら、絵をしまって顔にもどる
                         show.stop()
                     if engine.notice(now) and arms:
@@ -517,11 +552,33 @@ def main(argv=None):
                     caption.hold(now)  # 話している間と、顔の登録で答えを待っている間は消さない
                 caption.update(now)
 
+        if timer:
+            ring = timer.poll()
+            if ring:  # 時間になった（眠っていても起きて知らせる）
+                engine.notice(now)
+                engine.express("excited", 5.0, now)
+                if arms:
+                    arms.banzai()
+                conv.say(ring, chime())
+        if story:  # 絵つきのお話: 絵が届いたら、ページをめくる
+            if story.active:
+                engine.last_activity = engine.last_talk = now  # 読んでいるあいだは眠らない
+            while not story.pages.empty():
+                page = story.pages.get_nowait()
+                if page is None:
+                    if show and show.DONE == float("inf"):
+                        show.stop()
+                else:
+                    show, shown_title = DrawingShow(page, dots.rows, dots.top), True
+                    show.DONE = float("inf")   # 次の絵が来るまで出しておく
+
         if artist:  # お絵かき
             got = artist.poll()
             if got:
                 drawing, asked = got
-                if drawing is None:
+                if story and story.active:
+                    pass  # お話の途中に、前から描いていた絵ができた: 出さない
+                elif drawing is None:
                     engine.express("sad", 2.0, now)
                     say("ごめんね、うまく かけなかった。")
                 elif show is None:
@@ -533,7 +590,7 @@ def main(argv=None):
                         drawing.save(ALBUM)
                     except OSError as e:
                         print(f"[お絵かき] 保存できませんでした（{e}）")
-            elif doodler and show is None and not (conv and conv._thinking):
+            elif doodler and show is None and not (story and story.active) and not (conv and conv._thinking):
                 recent = conv and now - conv.last_reply < 600
                 doodler.tick(present, now - max(last_heard, conv.last_reply if conv else 0),
                              engine.sleeping, who=conv.who() if conv else None,
@@ -572,6 +629,8 @@ def main(argv=None):
                 caption.draw(canvas, ch - img.get_height() if img else None)
             else:
                 caption.draw(canvas)
+        if timer and timer.active and not show:
+            badge.draw(canvas, timer.left())
         if show_cam and tracker:
             img = tracker.preview()
             if img is not None:

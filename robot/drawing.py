@@ -26,7 +26,7 @@ import urllib.request
 
 import numpy as np
 
-from .conversation import _THINK_RE, contains_any
+from .conversation import _THINK_RE, KEEP_ALIVE, contains_any
 
 C = 40                      # 絵のドットの数（一辺）
 N = 48                      # 画面のドットの数（一辺）
@@ -79,6 +79,8 @@ title は ひらがなで短く（例「ねこ」「ロケット」）。
 {example}
 
 描くもの: {subject}"""
+JSON_NOTE = ("\n\n答えは次の JSON スキーマに合う JSON だけを、空白や改行をつめて書いてください。"
+             "説明や ``` は書かないでください。図形は多くても 20 個まで。三角は x,y,x2,y2,x3,y3 を全部書きます。\n")
 
 EXAMPLE = {"title": "おひさまと いえ", "background": "skyblue", "shapes": [
     {"type": "rect", "color": "lightgreen", "x": 0, "y": 31, "w": 40, "h": 9},
@@ -339,9 +341,11 @@ class Artist:
         self.url, self.model, self.timeout = url.rstrip("/"), model, timeout
         self.ready = queue.Queue()     # (Drawing, 頼まれたか) ができたら入る
         self.busy = False
+        self.cancelled = lambda: False  # True を返すと、作っている途中でもやめる
         self.use_format = True         # Ollama の structured outputs を使う（断られたら止める）
 
-    def _chat(self, prompt, schema, image=None, temperature=0.8, num_predict=1500):
+    def _chat(self, prompt, schema, image=None, temperature=0.8, num_predict=1500,
+              note=JSON_NOTE):
         """JSON で答えてもらう。
 
         ふつうは Ollama の structured outputs（format）で形を決める。Mac の MLX で動く
@@ -356,17 +360,15 @@ class Artist:
                     raise
                 print(f"[お絵かき] Ollama が JSON の形の指定を使えないので、ことばで頼みます（{e.code}）")
                 self.use_format = False
-        hint = ("\n\n答えは次の JSON スキーマに合う JSON だけを、空白や改行をつめて書いてください。"
-                "説明や ``` は書かないでください。図形は多くても 20 個まで。三角は x,y,x2,y2,x3,y3 を全部書きます。\n"
-                + json.dumps(schema, ensure_ascii=False))
+        hint = note + json.dumps(schema, ensure_ascii=False)
         return extract_json(self._post(prompt + hint, image, temperature, num_predict * 2, None))
 
     def _post(self, prompt, image, temperature, num_predict, schema):
         msg = {"role": "user", "content": prompt}
         if image:
             msg["images"] = [base64.standard_b64encode(image).decode()]
-        body = {"model": self.model, "messages": [msg], "stream": False,
-                "think": False, "keep_alive": "30m",
+        body = {"model": self.model, "messages": [msg], "stream": True,
+                "think": False, "keep_alive": KEEP_ALIVE,   # 短くすると、会話のモデルまでメモリから外れる
                 "options": {"temperature": temperature, "num_predict": num_predict,
                             "num_ctx": 8192}}   # 会話と同じ値（conversation.NUM_CTX）
         if schema is not None:
@@ -374,10 +376,19 @@ class Artist:
         req = urllib.request.Request(self.url + "/api/chat", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.loads(r.read().decode("utf-8")).get("message", {}).get("content", "")
+            out = []
+            for line in r:   # 少しずつ受けとる（途中でやめると接続が閉じ、Mac も作るのをやめる）
+                if self.cancelled():
+                    raise ValueError("とちゅうでやめました")
+                if line.strip():
+                    part = json.loads(line.decode("utf-8"))
+                    if part.get("error"):
+                        raise ValueError(part["error"])
+                    out.append(part.get("message", {}).get("content", ""))
+            return "".join(out)
 
-    def picture(self, subject):
-        prompt = DRAW_PROMPT.format(colors=" ".join(PALETTE), max=MAX_SHAPES,
+    def picture(self, subject, max_shapes=MAX_SHAPES):
+        prompt = DRAW_PROMPT.format(colors=" ".join(PALETTE), max=max_shapes,
                                     example=json.dumps(EXAMPLE, ensure_ascii=False),
                                     subject=subject)
         return Drawing(self._chat(prompt, SCHEMA), "picture")
